@@ -24,6 +24,33 @@ fn empty_commit(sb: &Sandbox, repo: &Path, msg: &str) -> String {
 }
 
 #[test]
+fn checkout_warning_reads_only_ids_and_caps_doctor_history() {
+    let sb = Sandbox::new();
+    let repo = sb.init_repo("main");
+    let base = oid(&sb.head(&repo));
+    let mut commits = (0..9)
+        .map(|_| oid(&empty_commit(&sb, &repo, "private subject")))
+        .collect::<Vec<_>>();
+    commits.reverse();
+    let git = sb.open(&repo);
+    let (branch, tip) = git.checkout_branch().unwrap().unwrap();
+    assert_eq!(branch, "main");
+    assert_eq!(tip, commits[0]);
+    git.take_git_calls();
+    let (count, sample) = git.checkout_commits(&base, &tip, Some(7)).unwrap();
+    assert_eq!(count, 7);
+    assert_eq!(sample, commits[..5]);
+    let calls = git.take_git_calls();
+    assert!(find_call(&calls, "log").is_none());
+    assert!(calls.iter().any(|c| args_of(c).iter().any(|a| a == "--max-count=7")));
+    let (count, sample) = git.checkout_commits(&base, &tip, None).unwrap();
+    assert_eq!(count, 9);
+    assert_eq!(sample, commits[..5]);
+    sb.git(&repo, &["switch", "-q", "--detach"]);
+    assert!(git.checkout_branch().unwrap().is_none());
+}
+
+#[test]
 fn option_like_arguments_are_refused_not_executed() {
     let sb = Sandbox::new();
     let repo = sb.init_repo("main");

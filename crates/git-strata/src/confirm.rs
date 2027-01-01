@@ -157,7 +157,7 @@ fn add_checkout_warning(config: Option<&Config>, name: &RepoName, data: &mut Val
             let chain = strata_deps::publish_chain(&git, &rc.publish.branch).ok()??;
             show::checkout_base(&chain).cloned()
         });
-    if let Some(warning) = top.and_then(|top| show::checkout_warning(&git, &top))
+    if let Some(warning) = top.and_then(|top| show::checkout_warning(&git, &top, None))
         && let Some(warnings) = data
             .entry("warnings")
             .or_insert_with(|| json!([]))

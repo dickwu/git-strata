@@ -1,7 +1,7 @@
 //! Seed files (§5.3): which configured seeds a workspace gets, and copying
 //! them under the workspace root without following symlinks.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
@@ -93,6 +93,9 @@ fn plan(cfg: &RepoConfig, git: &Git, main: &Path, base: &Path, tree: &TreeOid, c
 
         // 1. Inspect the source through pinned parents. A path-based lstat
         // would already have traversed a linked parent before the check.
+        if checks && git_metadata(p) {
+            fail!(Code::InvalidInput, format!("seed file {p} names git metadata"), json!({ "reason": "git_metadata" }));
+        }
         let src = main.join(p.as_str());
         let attrs = match strata_apfs::attrs_of(main, p) {
             Ok(attrs) => attrs,
@@ -185,21 +188,36 @@ fn plan(cfg: &RepoConfig, git: &Git, main: &Path, base: &Path, tree: &TreeOid, c
             fail!(Code::InvalidInput, format!("seed file {p} is not ignored"), json!({ "reason": "not_ignored" }));
         }
 
-        if checks {
-            if size > CHECK_SEED_LIMIT {
-                fail!(Code::TooLarge, format!("seed file {p} exceeds the check limit"),
-                    json!({ "reason": "seed_too_large", "limit": CHECK_SEED_LIMIT, "size": size }));
-            }
-            if let Some(target) = &link && !check_link(base, p, target)? {
-                fail!(Code::InvalidInput, format!("seed link {p} must stay in the checked tree"),
-                    json!({ "reason": "unsafe_seed_link" }));
-            }
+        if checks && size > CHECK_SEED_LIMIT {
+            fail!(Code::TooLarge, format!("seed file {p} exceeds the check limit"),
+                json!({ "reason": "seed_too_large", "limit": CHECK_SEED_LIMIT, "size": size }));
         }
 
         // 5.
         plan.push(SeedSource { path: p.clone(), source: src, link, size, source_mtime: mtime });
     }
-    Ok(plan)
+    if !checks || !plan.iter().any(|s| s.link.is_some()) {
+        return Ok(plan);
+    }
+    // A missing target can itself be another seed link. Check the complete
+    // set before creating anything, independent of configuration order.
+    let links: BTreeSet<_> = plan.iter().filter(|s| s.link.is_some()).map(|s| key(&s.path)).collect();
+    let mut safe = Vec::with_capacity(plan.len());
+    for seed in plan {
+        let p = &seed.path;
+        if let Some(target) = &seed.link
+            && !check_link(base, p, target, &|q| links.contains(&key(q)))?
+        {
+            if explicit {
+                return Err(StrataError::new(Code::InvalidInput, format!("seed link {p} must stay in the checked tree"))
+                    .with_detail(json!({"field":"seed_files", "rule":"seed_files", "index":first[&key(p)],
+                        "path":p, "reason":"unsafe_seed_link"})));
+            }
+            continue;
+        }
+        safe.push(seed);
+    }
+    Ok(safe)
 }
 
 // Generated sources and local settings are small. Cap even a source that
@@ -221,21 +239,33 @@ pub fn seed_for_checks(cfg: &RepoConfig, git: &Git, dir: &Path, tree: &TreeOid) 
             continue;
         }
         let src = strata_apfs::open_rooted_file(&cfg.path, p)?;
-        let mode = src.metadata().map_err(|e| classify_io_error(&e, IoSide::Read, &seed.source))?.mode();
-        let mut dst = strata_apfs::create_file_rooted(dir, p, mode & 0o700)?;
-        let n = std::io::copy(&mut src.take(CHECK_SEED_LIMIT + 1), &mut dst)
+        let metadata = || src.metadata().map_err(|e| classify_io_error(&e, IoSide::Read, &seed.source));
+        let changed = || StrataError::new(Code::Drift, format!("seed file {p} changed while being copied"))
+            .with_detail(json!({ "reason": "seed_changed", "path": p }));
+        let before = metadata()?;
+        if before.len() != seed.size || mtime_of(&before) != seed.source_mtime {
+            return Err(changed());
+        }
+        let mut dst = strata_apfs::create_file_rooted(dir, p, before.mode() & 0o700)?;
+        let n = std::io::copy(&mut (&src).take(seed.size), &mut dst)
             .map_err(|e| classify_io_error(&e, IoSide::Write, &dir.join(p.as_str())))?;
-        if n != seed.size {
-            return Err(StrataError::new(Code::Drift, format!("seed file {p} changed while being copied"))
-                .with_detail(json!({ "reason": "seed_changed", "path": p })));
+        let after = metadata()?;
+        if n != seed.size || after.len() != n || mtime_of(&after) != seed.source_mtime
+            || (after.ctime(), after.ctime_nsec()) != (before.ctime(), before.ctime_nsec())
+        {
+            return Err(changed());
         }
     }
     Ok(seeds.into_iter().map(|seed| seed.path).collect())
 }
 
+fn git_metadata(p: &RepoPath) -> bool {
+    p.as_str().split('/').any(|s| s.eq_ignore_ascii_case(".git"))
+}
+
 /// A link can go up from its own parent, but never above the repo or
 /// through a second link in the candidate. Do not resolve it on the host.
-fn check_link(dir: &Path, path: &RepoPath, target: &Path) -> Result<bool> {
+fn check_link(dir: &Path, path: &RepoPath, target: &Path, planned_link: &dyn Fn(&RepoPath) -> bool) -> Result<bool> {
     let mut at = PathBuf::from(path.as_str());
     at.pop();
     let mut descending = false;
@@ -251,6 +281,9 @@ fn check_link(dir: &Path, path: &RepoPath, target: &Path) -> Result<bool> {
         }
     }
     let Ok(p) = RepoPath::try_from(at.to_string_lossy().into_owned()) else { return Ok(false) };
+    if git_metadata(&p) || planned_link(&p) || ancestors(&p).iter().any(planned_link) {
+        return Ok(false);
+    }
     match strata_apfs::attrs_of(dir, &p) {
         Ok(a) => Ok(matches!(a.kind, FileKind::File)),
         Err(e) if e.code == Code::NoSuchPath => Ok(true),

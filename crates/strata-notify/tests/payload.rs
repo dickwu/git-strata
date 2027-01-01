@@ -130,6 +130,76 @@ fn failure_diagnostics_are_optional_redacted_and_limited_to_stop_events() {
 }
 
 #[test]
+fn stopped_events_mask_credential_shaped_labels_and_paths_before_clipping() {
+    let mut fields = example();
+    fields.event = "flow.failed".into();
+    fields.summary = Some("step 01-test failed (InvalidInput / ghp_summary_canary)".into());
+    fields.diagnostics = Some(FlowDiagnostics {
+        step_reason: Some("exit_status".into()),
+        changed_paths: vec![
+            "src/tool/token.ts".into(),
+            "src/tool/--token path-canary".into(),
+        ],
+        error: Some(FlowError {
+            code: "InvalidInput".into(),
+            reason: Some("ghp_reason_canary".into()),
+            message: Some(
+                "bad input\n--password\n  value-canary\n+ curl -u short-canary\nfinal diagnostic"
+                    .into(),
+            ),
+        }),
+        ..Default::default()
+    });
+    let body = build(&fields).unwrap();
+    assert!(!body.json.contains("canary"), "{}", body.json);
+    let v = checked(&body);
+    assert_eq!(
+        v["changed_paths"],
+        json!(["src/tool/token.ts", "[redacted]"])
+    );
+    assert_eq!(v["step_reason"], "exit_status");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("final diagnostic")
+    );
+}
+
+#[test]
+fn maximum_stop_fields_still_fit_the_signed_body() {
+    let mut fields = large(900);
+    fields.event = "flow.parked".into();
+    fields.event_id = "e".repeat(64);
+    fields.flow = Some("f".repeat(48));
+    fields.step = Some(format!("01-{}", "s".repeat(48)));
+    fields.reason = Some("\"".repeat(256));
+    fields.ticket = Some("\0".repeat(128));
+    fields.action_required.as_mut().unwrap().see =
+        Some("git-strata flow status r-k3q7xm2abc".into());
+    fields.diagnostics = Some(FlowDiagnostics {
+        step_reason: Some("a".repeat(64)),
+        exit_code: Some(i32::MAX),
+        changed_paths: vec!["\\".repeat(4096); 20],
+        changed_path_count: Some(usize::MAX),
+        plan_id: Some("plan-abcdefgh".to_owned().try_into().unwrap()),
+        error: Some(FlowError {
+            code: "InvalidInput".into(),
+            reason: Some("r".repeat(64)),
+            message: Some("\"".repeat(1024)),
+        }),
+        ..Default::default()
+    });
+    let body = build(&fields).unwrap();
+    let v = checked(&body);
+    assert_eq!(v["event_id"], fields.event_id);
+    assert_eq!(v["exit_code"], i32::MAX);
+    assert_eq!(v["error"]["code"], "InvalidInput");
+    assert_eq!(v["plan_id"], "plan-abcdefgh");
+    assert_eq!(build(&fields).unwrap().json, body.json);
+}
+
+#[test]
 fn failure_paths_and_messages_fit_even_after_json_escaping() {
     let mut fields = large(450);
     fields.event = "flow.parked".into();

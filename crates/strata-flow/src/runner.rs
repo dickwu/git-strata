@@ -964,7 +964,7 @@ impl<'r, 'a> Runner<'r, 'a> {
         }
 
         let protected = strict::protected(self.flow, index);
-        let envelope = step_envelope(&outcome.stdout_tail, &prepared.spec.env);
+        let envelope = step_envelope(&outcome.stdout_tail, &prepared.spec.env, &self.file().vars);
         let judged = judge(
             &outcome,
             envelope.as_ref(),

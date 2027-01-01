@@ -192,8 +192,10 @@ The version contains the plan ID, all baseline and candidate tree IDs, and
 the fingerprint of this export. Legacy definitions, runs, requests and
 verdicts remain v1. A v1 verdict cannot approve a strict review.
 
-When a publish check fails, I keep its command, exit code and bounded
+When a publish check fails, I keep its masked command, exit code and bounded
 output tail in the failed step's `error.detail` and private `run.log`.
+I mask known flow and environment values before I write either file.
+I also mask diagnostics received from a daemon that returns raw output.
 I return them for both `park` and `abort`. I keep the transition summary
 free of commands and output. In the [failure webhook](../../skills/git-strata/reference.md#outbound-webhooks)
 I include a short redacted command and output tail in `error.message`.
@@ -214,6 +216,10 @@ from a failed child. I mask rendered environment and flow variable
 values before projection. I apply the shared argument and credential
 rules before clipping. I keep the full local check detail out of the
 event, including any spawn error. I read older records without these fields.
+
+On an ordinary rerun after a human gate I accept a legacy `NoCommit`
+for an unchanged publish or an explicitly `Equal` push. I keep missing
+or non-equal push states, timeouts and signals on the failure path.
 
 ### Inspecting a completed strict flow
 

@@ -1603,5 +1603,7 @@ reported by the push, including after a replay. For a missing or behind
 chain I compare with origin to avoid warning about commits already there.
 I skip an unavailable comparison. I never push, replay or move checkout
 commits as a result of this check. In `doctor` I report an independent
-`checkout_commits` warning with reason `outside_publish_chain`. I leave a
-diverged or rewound chain to its existing finding.
+`checkout_commits` warning with reason `outside_publish_chain`. I report the
+chain first, then count at most 1,001 checkout commits in doctor. At that
+limit I set `evidence.count_is_lower_bound` to `true`. I leave a diverged
+or rewound chain to its existing finding.

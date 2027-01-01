@@ -739,6 +739,26 @@ impl Runner<'_, '_> {
             && let Some(detail) = error.detail
         {
             reported.detail = serde_json::from_value(detail).ok();
+            // A publish gate runs through the host, without the ordinary
+            // child envelope. Apply the same masking before saving or logging.
+            if let Some(check) = &mut reported.detail {
+                let env = if self.flow.env.is_empty() && step.env.is_empty() {
+                    Ok(BTreeMap::new())
+                } else {
+                    self.step_vars(index, step)
+                        .and_then(|vars| self.child_env(index, step, &vars))
+                };
+                match env {
+                    Ok(env) => check.mask_values(
+                        crate::envelope::private_values(&env).chain(self.file().vars.values()),
+                    ),
+                    Err(_) => {
+                        check.command = "[redacted]".into();
+                        check.output_tail = "[redacted]".into();
+                        check.spawn_error = None;
+                    }
+                }
+            }
         }
         let exit = reported.detail.as_ref().and_then(|d| {
             d.exit_code

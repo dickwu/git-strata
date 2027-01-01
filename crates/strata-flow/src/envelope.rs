@@ -15,7 +15,7 @@ use serde_json::Value;
 use strata_types::{Code, FlowError, StrataError, redact};
 
 use crate::Reason;
-use crate::exec::{Failure, Outcome};
+use crate::exec::{Exit, Failure, Outcome};
 
 /// One `{"ok","data","error"}` line from a child.
 #[derive(Clone, PartialEq)]
@@ -36,7 +36,7 @@ impl fmt::Debug for Envelope {
 }
 
 /// The engine never branches on diagnostic text.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct EnvelopeError {
     /// `None` for a code this build does not know.
     pub code: Option<Code>,
@@ -45,7 +45,18 @@ pub struct EnvelopeError {
     /// `detail.command`, the gated command's label such as `publish` or
     /// `deps approve`, if it is short printable text.
     pub command: Option<String>,
+    /// The legacy no-change publish or an explicitly equal push on resume.
+    no_commit_after_human: bool,
+    private_reason: bool,
     message: Message,
+}
+
+impl fmt::Debug for EnvelopeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EnvelopeError")
+            .field("code", &self.code)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Held only until the projection for a stopped attempt is made.
@@ -110,6 +121,18 @@ pub fn parse_envelope(stdout_tail: &[u8]) -> Option<Envelope> {
                 code,
                 reason: text("reason").filter(|r| snake_word(r)).map(str::to_owned),
                 command: text("command").filter(|c| label(c)).map(str::to_owned),
+                no_commit_after_human: detail.is_none_or(|d| match d.get("state") {
+                    Some(state) => state == "Equal",
+                    // A guarded push without a tip reports just the repo.
+                    // The publish no-change response carries its base.
+                    None => {
+                        d.get("branch").is_none()
+                            && (d.get("repo").is_none()
+                                || d.get("base").is_some()
+                                || d["reason"] == "nothing_to_publish")
+                    }
+                }),
+                private_reason: false,
                 message: match check {
                     Some(c) => Message::Check(Box::new(c)),
                     None => Message::Text(message.to_owned()),
@@ -126,7 +149,7 @@ pub fn parse_envelope(stdout_tail: &[u8]) -> Option<Envelope> {
 fn mask<'a>(raw: &str, values: impl Iterator<Item = &'a String>) -> String {
     // Classify credentials before replacing literals. A rendered value
     // might itself match part of a flag such as --password.
-    let mut text = redact::diagnostic(&crate::clean_text(raw));
+    let mut text = redact::diagnostic(raw).replace("[redacted]", "\0");
     let mut values: Vec<_> = values.filter(|v| !v.is_empty()).collect();
     values.sort_unstable_by_key(|v| std::cmp::Reverse(v.len()));
     for value in values {
@@ -159,16 +182,25 @@ pub(crate) fn private_values(
 
 /// Remove the rendered environment while it is still available. No child
 /// data, arbitrary detail, or raw error text goes into a notification.
-pub(crate) fn step_envelope(stdout: &[u8], env: &BTreeMap<String, String>) -> Option<Envelope> {
+pub(crate) fn step_envelope(
+    stdout: &[u8],
+    env: &BTreeMap<String, String>,
+    vars: &BTreeMap<String, String>,
+) -> Option<Envelope> {
     let mut envelope = parse_envelope(stdout)?;
     if let Some(e) = &mut envelope.error {
-        let values = private_values(env);
+        let values = private_values(env).chain(vars.values());
+        // Keep the original reason for gate decisions. A child's snake_case
+        // word is not necessarily safe to persist or put in a summary.
+        e.private_reason = e.reason.as_ref().is_some_and(|r| {
+            redact::private_value(r)
+                || values
+                    .clone()
+                    .any(|v| v == r || (v.len() >= 4 && r.contains(v)))
+        });
         match &mut e.message {
             Message::Text(text) => *text = mask(text, values),
-            Message::Check(check) => {
-                check.command = mask(&check.command, values.clone());
-                check.output_tail = mask(&check.output_tail, values);
-            }
+            Message::Check(check) => check.mask_values(values),
             Message::Absent | Message::Candidate(_) => {}
         }
     }
@@ -208,6 +240,7 @@ pub struct StepError {
 /// and transition summaries. A notification gets only a redacted excerpt.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckFailure {
+    #[serde(deserialize_with = "check_command")]
     pub command: String,
     #[serde(default)]
     pub exit_code: Option<i32>,
@@ -221,13 +254,24 @@ pub struct CheckFailure {
     pub spawn_error: Option<String>,
 }
 
-// Older daemons capped bytes before lossy UTF-8 decoding. Enforce the
-// 8 KiB limit again on the text that enters the local run record.
+impl CheckFailure {
+    pub(crate) fn mask_values<'a>(&mut self, values: impl Iterator<Item = &'a String> + Clone) {
+        self.command = mask(&self.command, values.clone());
+        if let Some(error) = &mut self.spawn_error {
+            *error = mask(error, values.clone());
+        }
+        self.output_tail = redact::bound_check_output(mask(&self.output_tail, values));
+    }
+}
+
+fn check_command<'de, D: serde::Deserializer<'de>>(input: D) -> Result<String, D::Error> {
+    Ok(redact::diagnostic(&String::deserialize(input)?))
+}
+
+// Older daemons returned raw output and capped bytes before UTF-8 decoding.
+// Redact first so clipping cannot remove a credential's label.
 fn check_tail<'de, D: serde::Deserializer<'de>>(input: D) -> Result<String, D::Error> {
-    let mut text = String::deserialize(input)?;
-    let start = text.ceil_char_boundary(text.len().saturating_sub(8 * 1024));
-    text.drain(..start);
-    Ok(text)
+    Ok(redact::bound_check_output(check_command(input)?))
 }
 
 impl fmt::Debug for CheckFailure {
@@ -242,7 +286,7 @@ impl StepError {
     fn of(error: &EnvelopeError) -> Self {
         Self {
             code: error.code.map_or("unrecognized", Code::as_str).to_owned(),
-            reason: error.reason.clone(),
+            reason: error.reason.clone().filter(|_| !error.private_reason),
             message: error.message.clone(),
             detail: None,
         }
@@ -277,7 +321,15 @@ impl StepError {
         let message = if let Some(check) = self.check() {
             let mut command = safe(&check.command);
             command.truncate(command.floor_char_boundary(384));
-            let tail = safe(&check.output_tail);
+            // A full legacy tail may start in the middle of a credential
+            // (up to three extra bytes dropped to align UTF-8). Only
+            // complete lines from that tail may leave the machine.
+            let output = &check.output_tail;
+            let tail = safe(if output.len() >= redact::CHECK_OUTPUT_TAIL - 3 {
+                output.split_once('\n').map_or("", |(_, rest)| rest)
+            } else {
+                output
+            });
             let start = tail.ceil_char_boundary(tail.len().saturating_sub(512));
             format!("Check `{command}` failed. {}", &tail[start..])
         } else if matches!(self.message, Message::Candidate(_)) {
@@ -378,7 +430,13 @@ pub fn judge(
             }
             Some(Code::Unknown) => return human(Reason::OutcomeUnknown, Some("inspect"), None),
             Some(Code::Corrupt) => return Judged::Corrupt(StepError::of(error)),
-            Some(Code::NoCommit) if after_human => return Judged::Exited { no_commit: true },
+            Some(Code::NoCommit)
+                if after_human
+                    && error.no_commit_after_human
+                    && matches!(outcome.failure, None | Some(Failure::Exit(Exit::Code(1)))) =>
+            {
+                return Judged::Exited { no_commit: true };
+            }
             _ => {}
         }
     }

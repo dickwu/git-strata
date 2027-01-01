@@ -1291,8 +1291,9 @@ billing-api `.env` and front `.env.local`.
   `seed_files` and keep them in the main checkout. After staging I copy
   eligible seeds into the private check directory, using the candidate's
   tracked files and ignore rules. I cap each check seed at 16 MiB and
-  reject escaping links. A missing source is skipped. I use only trusted
-  checks because they can read local settings. I can disable all seeds
+  reject escaping links, chains of links and paths into `.git`.
+  I skip missing sources and refuse files that change during copying.
+  I use only trusted checks because they can read local settings. I can disable all seeds
   with `seed_files = []`.
 - **Kept current.** Every 2 s (`SEED_REFRESH_EVERY`) the daemon re-clones a
   seed copy whose main-checkout source changed, as long as the copy is still
@@ -1525,8 +1526,9 @@ files: the daemon stores queued bodies in its outbox.
 For `flow.parked` and `flow.failed` I can read the step reason, exit code
 or signal, plan ID, local log path and changed input paths in the
 [webhook body](skills/git-strata/reference.md#outbound-webhooks). For
-`CheckFailed` I include a redacted excerpt of the command and output tail.
-I keep sensitive data out of check output even with redaction enabled.
+`CheckFailed` I mask credentials in the command and output before saving
+the failure and sending a shorter excerpt. I still keep sensitive data
+out of check output because unlabelled values can escape detection.
 
 The desktop app lists the configured webhooks in a session's detail: the host
 each one posts to, its events, whether it is on, and how its last delivery went.
@@ -1776,15 +1778,17 @@ Upgrade both binaries before adding the new settings. See
 
 ## Origin moved under the unpushed chain: push replays
 
-When the chain top already equals origin (`Equal`), I get exit 0 and
+When the chain top matches the origin tracking ref (`Equal`), I get exit 0 and
 `data.status: "noop"`. I send no commits and run no post-push auto-close.
-I still need the normal confirmation on a guarded repo. A missing chain,
+I fetch before comparing on an unguarded repo. On a guarded repo I still
+need confirmation and use the last recorded origin tip. A missing chain,
 a chain behind origin or a refused push still returns a nonzero exit.
 
 I check `data.warnings[]` even on a no-op. A `CheckoutCommits` warning names
 the checked-out branch, the count and up to five newest SHAs outside the
 publish chain. Only that chain goes to origin. I can also see this warning
-in `git-strata doctor --repo REPO` as `checkout_commits`.
+in `git-strata doctor --repo REPO` as `checkout_commits`. In doctor I stop
+counting at 1,001 and mark that count as a lower bound.
 
 A repo with `publish.push = false` keeps its published commits on
 `refs/strata/publish/<branch>` until `git-strata push`. When someone else

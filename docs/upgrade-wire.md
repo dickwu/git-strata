@@ -90,10 +90,25 @@ pending observations. It cannot recreate runs that were never observed.
 I add `diagnostics` to `webhook_emit` only for a parked or failed flow
 when that call's status probe lists `webhook.flow_diagnostics`. I omit
 the parameter for older daemons. I accept older requests without it.
+If a replacement daemon explicitly rejects the unknown `diagnostics`
+parameter before dispatch, I resend once without that parameter. I keep
+the event ID and retry budget and use a fresh request ID. I never make
+this fallback after a handler error or an uncertain write.
 I keep webhook `schema_version: 1` because I append optional fields as
 I do for proposal lifecycle events. I preserve the base key order, types,
 event IDs, 4,095-byte cap and signing of the final bytes. I leave other
 events unchanged. I use no new method, store migration or config key.
+
+When I receive an older daemon's `CheckFailed`, I mask its command
+and output before displaying the error, including when it appears in
+`detail.cause` under a cleanup failure. I preserve the outer error code.
+
+I can read runs written before these additions. For a rollback I keep a
+compatible CLI available to inspect or resume newer runs. An older CLI
+can reject the new strict message fields in `flow/resolved.json` or the
+new step and transition fields in `flow/run.json`. I leave those private
+files intact. The store downgrade floor covers the database, pins and
+config, independently of a runner's private files.
 
 ## Equal push
 

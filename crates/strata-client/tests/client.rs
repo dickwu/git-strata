@@ -78,6 +78,41 @@ fn daemon_down_shape(e: &StrataError, sock: &Path) {
 }
 
 #[test]
+fn old_daemon_check_diagnostics_are_masked_even_inside_a_cleanup_failure() {
+    for cleanup in [false, true] {
+        let check = json!({
+            "code":"CheckFailed",
+            "message":"check `curl -u account:argument-canary` failed",
+            "detail":{
+                "command":"curl -u account:argument-canary", "index":2, "exit_code":9,
+                "output_tail":format!("PASSWORD={}output-canary\nfinal diagnostic\n", "x".repeat(9000)),
+            }
+        });
+        let error = if cleanup {
+            json!({"code":"Unknown", "message":"cleanup failed",
+                "detail":{"reason":"cleanup","cause":check}})
+        } else {
+            check
+        };
+        let frame = json!({"id":"1","ok":false,"error":error});
+        let error = failed(strata_client::parse_reply("publish_execute", "1", &frame.to_string()));
+        let saved = serde_json::to_value(error).unwrap();
+        assert!(!saved.to_string().contains("canary"));
+        let check = if cleanup {
+            assert_eq!(saved["code"], "Unknown");
+            &saved["detail"]["cause"]
+        } else {
+            &saved
+        };
+        assert_eq!(check["code"], "CheckFailed");
+        assert_eq!(check["detail"]["exit_code"], 9);
+        assert!(check["detail"]["command"].as_str().unwrap().contains("curl"));
+        let tail = check["detail"]["output_tail"].as_str().unwrap();
+        assert!(tail.len() <= 8192 && tail.ends_with("final diagnostic\n"));
+    }
+}
+
+#[test]
 fn call_maps_errors_like_cli() {
     // ok → data; the request is one line with a decimal-string id, method, params.
     let (r, req, _) = run(

@@ -469,6 +469,30 @@ fn validate(fx: &Fx, plan: &mut strata_types::PublishPlan) -> strata_publish::Re
 }
 
 #[test]
+fn group_only_checks_distinguish_default_disabled_and_legacy_seed_rules() {
+    let mut fx = Fx::with(&["web"]);
+    fx.cfg_mut("web").checks.clear();
+    fx.cfg_mut("web").group_checks = vec!["test ! -e .DS_Store".into()];
+    fx.cfg_mut("web").seed_files = None;
+    let (_, g) = world::edited(&fx, "web", "src/index.ts", b"changed\n");
+    let mut plan = candidates(&fx, &g).unwrap();
+    assert_eq!(plan.repos[0].rules.get("seed_files"), Some(&serde_json::Value::Null));
+    validate(&fx, &mut plan).unwrap();
+    fx.cfg_mut("web").seed_files = Some(vec![]);
+    let e = world::verify(&fx, "web", &plan, &[]).unwrap_err();
+    assert_eq!(e.detail.unwrap()["why"], "config_changed");
+
+    // The previous executor did not provide seeds in its group layout.
+    plan.repos[0].rules.remove("seed_files");
+    fx.cfg_mut("web").seed_files = Some(rps(&[".DS_Store"]));
+    fs::write(fx.main("web").join(".DS_Store"), "local\n").unwrap();
+    world::verify(&fx, "web", &plan, &[]).unwrap();
+    let deps = fx.deps_ctx("web");
+    let ss = fx.sessions();
+    strata_publish::strict::group::recheck(&fx.ctx(&deps, &ss), &plan, &Default::default()).unwrap();
+}
+
+#[test]
 fn group_validation_and_final_checks_use_private_seeds() {
     let mut fx = Fx::with(&["web"]);
     fx.cfg_mut("web").seed_files = Some(rps(&[".DS_Store"]));

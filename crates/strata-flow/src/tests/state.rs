@@ -312,6 +312,13 @@ fn envelope_debug_never_shows_data() {
     assert!(!text.contains("hunter2"), "{text}");
     let outcome = outcome(None, line);
     assert!(!format!("{outcome:?}").contains("hunter2"));
+    let check = envelope(
+        "CheckFailed",
+        Some("ghp_canary"),
+        Some("test --token canary"),
+    );
+    let parsed = parse_envelope(check.as_bytes()).unwrap();
+    assert!(!format!("{parsed:?}").contains("canary"));
 }
 
 fn human(reason: Reason, gate: Option<&str>, sub: Option<&str>) -> Judged {
@@ -414,6 +421,57 @@ fn strict_check_detail_accepts_old_runs_and_bounds_old_daemon_output() {
     let tail = saved["detail"]["output_tail"].as_str().unwrap();
     assert!(tail.len() <= 8192 && tail.ends_with("private output"));
     assert!(saved["detail"].get("unrelated").is_none());
+}
+
+#[test]
+fn a_push_state_other_than_equal_cannot_complete_an_after_human_rerun() {
+    for detail in [
+        json!({"repo":"tool"}),
+        json!({"branch":"main","state":null}),
+        json!({"state":"Absent"}),
+        json!({"state":"Behind"}),
+        json!({"state":"Diverged"}),
+        json!({"state":"Rewound"}),
+    ] {
+        let reply = json!({"ok":false, "data":null, "error":{
+            "code":"NoCommit", "message":"nothing to push", "detail":detail
+        }})
+        .to_string();
+        let out = failed_with(&reply);
+        let parsed = parse_envelope(reply.as_bytes());
+        assert!(
+            matches!(
+                judge(&out, parsed.as_ref(), true, true),
+                Judged::Failed { .. }
+            ),
+            "{detail}"
+        );
+    }
+    for detail in [
+        json!({"state":"Equal"}),
+        json!({"repo":"tool","base":"a".repeat(40)}),
+    ] {
+        let reply = json!({"ok":false, "data":null, "error":{
+            "code":"NoCommit", "message":"no change", "detail":detail
+        }})
+        .to_string();
+        let parsed = parse_envelope(reply.as_bytes());
+        assert_eq!(
+            judge(&failed_with(&reply), parsed.as_ref(), true, true),
+            Judged::Exited { no_commit: true }
+        );
+        for failure in [
+            Failure::Timeout,
+            Failure::Exit(Exit::Signal(9)),
+            Failure::Exit(Exit::Code(2)),
+        ] {
+            let out = outcome(Some(failure), &reply);
+            assert!(matches!(
+                judge(&out, parsed.as_ref(), true, true),
+                Judged::Failed { .. }
+            ));
+        }
+    }
 }
 
 #[test]

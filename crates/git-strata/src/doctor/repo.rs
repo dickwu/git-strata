@@ -140,11 +140,9 @@ pub(super) fn chain_probe(
             repo: Some(name.clone()),
             ..at.clone()
         },
-        run: Box::new(move |sink| {
-            sink.add(match &repo {
-                Ok(repo) => chain(&base, &name, repo, sink),
-                Err(by) => Check::blocked(&object(&name), CHAIN, by),
-            })
+        run: Box::new(move |sink| match &repo {
+            Ok(repo) => chain(&base, &name, repo, sink),
+            Err(by) => sink.add(Check::blocked(&object(&name), CHAIN, by)),
         }),
     }
 }
@@ -245,7 +243,7 @@ fn last_fetch(
 }
 
 /// Whether origin has what was published.
-fn chain(base: &Base, name: &RepoName, repo: &Repo, sink: &Sink<()>) -> Check {
+fn chain(base: &Base, name: &RepoName, repo: &Repo, sink: &Sink<()>) {
     let object = object(name);
     let cfg = &repo.cfg;
     let at = target(name, cfg);
@@ -255,21 +253,7 @@ fn chain(base: &Base, name: &RepoName, repo: &Repo, sink: &Sink<()>) -> Check {
     let fail = |reason: &str, step: Step| Check::fail(&object, CHAIN, reason, step.next(&at));
     let error = |e: StrataError| git_error(&object, CHAIN, &e, &at);
     let chain = repo.chain();
-    if let Ok(Some(c)) = &chain
-        && let Some(top) = crate::show::checkout_base(c)
-        && let Some(warning) = crate::show::checkout_warning(&repo.git, top)
-    {
-        sink.add(
-            Check::warn(
-                &object,
-                "checkout_commits",
-                "outside_publish_chain",
-                Step::CheckoutCommits.next(&at),
-            )
-            .with(warning),
-        );
-    }
-    let check = match chain {
+    let check = match &chain {
         // Origin's branch is not known; that matters once something waits.
         Ok(None) => match repo.git.read_ref(&chain_ref(branch)) {
             Ok(None) => pass("nothing_published"),
@@ -284,7 +268,22 @@ fn chain(base: &Base, name: &RepoName, repo: &Repo, sink: &Sink<()>) -> Check {
             (ChainState::Rewound, _) => fail("chain_rewound", step_of(base, name, c.state)),
             _ => pass("ok"),
         },
-        Err(e) => error(e),
+        Err(e) => error(e.clone()),
     };
-    check.with(json!({ "branch": branch }))
+    // A slow optional warning must not turn a known chain result into a timeout.
+    sink.add(check.with(json!({ "branch": branch })));
+    if let Ok(Some(c)) = &chain
+        && let Some(top) = crate::show::checkout_base(c)
+        && let Some(warning) = crate::show::checkout_warning(&repo.git, top, Some(COUNT_MAX))
+    {
+        sink.add(
+            Check::warn(
+                &object,
+                "checkout_commits",
+                "outside_publish_chain",
+                Step::CheckoutCommits.next(&at),
+            )
+            .with(warning),
+        );
+    }
 }

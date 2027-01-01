@@ -132,7 +132,7 @@ completed copies and `error.detail.backups` for saved originals before retrying.
 | `Drift` (`group_deps_unavailable`) | Inspect `detail.why`, `needed`, `inputs_hash` and `hint`. Seal the exact inputs using the normal dependency procedure. For `confirmation_required`, hand the proposal to a human. Never reuse checks from the previous set. |
 | `Drift` (`group_tree_mismatch`, `candidate_changed`) | The export changed or contains an unsafe link. Inspect the paths and checkout filters before preparing again. |
 | `CheckFailed` | I inspect `detail.repo`, `command`, `exit_code` and `output_tail` (up to 8 KiB). If there is no exit code, I check `signal` or `spawn_error`. For combined preflight I also check `check_kind` and `group_validation.repos`. A source fix needs new checkpoints and a new plan. |
-| `InvalidInput` / `unsafe_seed_link`, `TooLarge` / `seed_too_large`, `Drift` / `seed_changed` | I check the named seed in the main checkout. I need a stable file of at most 16 MiB or a safe relative link inside the checked repo. I never print its contents. |
+| `InvalidInput` / `unsafe_seed_link` or `git_metadata`, `TooLarge` / `seed_too_large`, `Drift` / `seed_changed` | I check the named seed in the main checkout. I need a stable file of at most 16 MiB or a relative link inside the checked repo. I avoid `.git` and links through other seeds. I never print seed contents. |
 | `CheckMutates` | Correct the configured command. `group_input_changed` names an exported input that changed. Discard the result. |
 | `HeadMoved` (other) | Another publish or main moved first. For sync, use the fresh report and re-resolve; already-resolved unchanged bytes need an explicit `--keep`. Bound retries as in [sync.md](sync.md). |
 | `PushRefused` | Remote refused (detail has its words). Report to the human. |
@@ -267,7 +267,8 @@ needs confirmation if the repo is guarded.
 If a publish check parks or fails the run, I read `detail.command`,
 `detail.exit_code` and `detail.output_tail`. I can also find them in
 `flow status RUN_ID` under `runs[].steps[].error.detail`. I keep the output
-private. I expect a short redacted excerpt in configured failure webhooks.
+private. I treat the masked command and output as sensitive even after
+redaction. I expect a shorter excerpt in configured failure webhooks.
 For `detail.step_reason: "candidate_changed"`, I inspect `detail.step`,
 `changed_paths` (up to 20), `changed_path_count` and `exit_code` or `signal`.
 I use `detail.plan_id` for the discarded plan and `data.plan_id` for the

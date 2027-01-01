@@ -588,6 +588,83 @@ fn transitions_are_sent_through_webhook_emit_and_overrides_only_narrow() {
 }
 
 #[test]
+fn stopped_flow_survives_a_legacy_webhook_parser_after_the_feature_probe() {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for (parser_refusal, lost_reply) in [(true, false), (false, false), (true, true)] {
+        let home = with_store();
+        let mut config = fs::OpenOptions::new()
+            .append(true)
+            .open(home.config_dir().join("config.toml"))
+            .unwrap();
+        writeln!(
+            config,
+            "\n[webhooks.bot]\nurl = \"http://127.0.0.1:9/hook\"\nsecret_env = \"STRATA_TEST_KEY\""
+        )
+        .unwrap();
+        drop(config);
+        write_flow(
+            &home,
+            "stop",
+            flow("stop", json!({}), json!([{"name":"bad","run":"exit 2"}])),
+        );
+        let drop_first = AtomicBool::new(lost_reply);
+        let daemon = FakeDaemon::start(&home.socket(), move |q| {
+            let id = &q["id"];
+            if q["method"] == "daemon_status" {
+                return json!({"id":id,"ok":true,"data":{"features":[
+                    "webhook.emit", "webhook.flow_diagnostics", "envelope.request_id"
+                ]}});
+            }
+            assert_eq!(q["method"], "webhook_emit");
+            if drop_first.swap(false, Ordering::SeqCst) {
+                return Value::Null;
+            }
+            if q["params"].get("diagnostics").is_some() {
+                let message = "webhook_emit: unknown field `diagnostics`, expected one of `event`, `event_id`";
+                let error = if parser_refusal {
+                    json!({"rpc":"Failed", "message":message})
+                } else {
+                    // An application failure with identical normalized text
+                    // and detail is not evidence of a parser refusal.
+                    json!({"code":"InvalidInput","message":message,"detail":{
+                        "reason":"rpc_failed","rpc":"Failed","method":"webhook_emit"
+                    }})
+                };
+                return json!({"id":id,"ok":false,"error":error});
+            }
+            json!({"id":id,"ok":true,"data":{"event_id":q["params"]["event_id"]}})
+        });
+        let out = home.run(&["flow", "run", "stop"]);
+        let result = refused(&out, "CheckFailed", "flow_step_failed");
+        let requests = daemon.operations();
+        assert_eq!(
+            requests.len(),
+            1 + usize::from(parser_refusal),
+            "{requests:#?}"
+        );
+        assert_eq!(requests[0]["params"]["diagnostics"]["exit_code"], 2);
+        let run = run_json(&home, result["data"]["run_id"].as_str().unwrap());
+        let sent = &run["transitions"].as_array().unwrap().last().unwrap()["notify"];
+        if lost_reply {
+            // A later refusal cannot prove the original write did not run.
+            // The transport may retry only with identical params and ID.
+            assert_eq!(sent, "pending");
+            assert_eq!(requests[0]["request_id"], requests[1]["request_id"]);
+            assert_eq!(requests[0]["params"], requests[1]["params"]);
+        } else if parser_refusal {
+            assert_eq!(sent, "sent");
+            let mut original = requests[0]["params"].clone();
+            original.as_object_mut().unwrap().remove("diagnostics");
+            assert_eq!(original, requests[1]["params"]);
+            assert_ne!(requests[0]["request_id"], requests[1]["request_id"]);
+        } else {
+            assert_eq!(sent, "pending");
+        }
+    }
+}
+
+#[test]
 fn a_waiting_run_holds_its_flow_lock_suspended_and_abort_releases_it() {
     let home = with_store();
     script(
@@ -2031,13 +2108,13 @@ exit 23"#,
 
 #[test]
 fn strict_publish_uses_rendered_overrides_then_the_latest_manual_subject_per_repo() {
-    for explicit in [true, false] {
+    for (shared, per_repo) in [(true, true), (false, true), (false, false)] {
         let live = support::live::Live::new(&["tool", "lib"], &[("a.txt", b"base\n")]);
         strict_release(&live.home);
         let path = live.home.config_dir().join("flows/strict.json");
         let mut doc: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         doc["strict_publish"]["paths"]["lib"] = json!(["a.txt"]);
-        if explicit {
+        if shared {
             // Confirmation applies to the later push only. This flow should
             // reach the local chain without any interactive resume.
             let config = live.home.config_dir().join("config.toml");
@@ -2047,6 +2124,8 @@ fn strict_publish_uses_rendered_overrides_then_the_latest_manual_subject_per_rep
             fs::write(config, text).unwrap();
             doc["vars"] = json!({"change":"overridden"});
             doc["strict_publish"]["message"] = json!("fix: {{ change }}\n\nFor {{ ticket }}");
+        }
+        if per_repo {
             doc["strict_publish"]["message_for"] = json!({"lib":"fix({{ repo }}): {{ change }}"});
         }
         write_flow(&live.home, "strict", doc);
@@ -2071,7 +2150,7 @@ fn strict_publish_uses_rendered_overrides_then_the_latest_manual_subject_per_rep
                 ],
             )
             .ok();
-            if !explicit {
+            if !shared {
                 // Consume the ordinary publish message window. The strict
                 // fallback still needs the subject for this session and repo.
                 support::live::write(&tool, "other.txt", b"separate change\n");
@@ -2100,11 +2179,11 @@ fn strict_publish_uses_rendered_overrides_then_the_latest_manual_subject_per_rep
                     live.home.path(),
                     &["log", "-1", "--format=%B", commit],
                 );
-                let want = match (explicit, repo) {
-                    (true, "lib") => "fix(lib): don't expand {{ ticket }}",
-                    (true, "tool") => "fix: don't expand {{ ticket }}\n\nFor message-test",
-                    (false, "tool") => "latest subject",
-                    (false, "lib") => {
+                let want = match (shared, per_repo, repo) {
+                    (_, true, "lib") => "fix(lib): don't expand {{ ticket }}",
+                    (true, _, "tool") => "fix: don't expand {{ ticket }}\n\nFor message-test",
+                    (false, _, "tool") => "latest subject",
+                    (_, false, "lib") => {
                         assert!(row["message"]["text"].is_null());
                         assert!(
                             text.starts_with("strata publish ") && text.contains(" (lib)\n"),
@@ -2119,6 +2198,41 @@ fn strict_publish_uses_rendered_overrides_then_the_latest_manual_subject_per_rep
             }
         });
     }
+}
+
+#[test]
+fn strict_message_validation_runs_after_interpolation_before_checkpointing() {
+    let live = support::live::Live::new(&["tool"], &[("a.txt", b"base\n")]);
+    strict_release(&live.home);
+    let path = live.home.config_dir().join("flows/strict.json");
+    let mut doc: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    doc["strict_publish"]["message"] = json!("{{ change }}");
+    doc["defaults"]["error_policy"] = json!("abort");
+    write_flow(&live.home, "strict", doc);
+    live.serve(|core| {
+        let session = live.new_session("reserved-message", "tool");
+        support::live::write(&live.ws(&session, "tool"), "a.txt", b"updated\n");
+        let out = live.run(&[
+            "flow",
+            "run",
+            "strict",
+            "--session",
+            session.as_str(),
+            "--var",
+            "change=fix subject\n\nStrata-Publish: injected",
+        ]);
+        let reply = refused(&out, "InvalidInput", "flow_step_failed");
+        assert_eq!(
+            reply["error"]["detail"]["step_reason"],
+            "plan_prepare_failed"
+        );
+        assert!(!out.stdout.contains("injected"));
+        assert!(core.store.publishes().unwrap().is_empty());
+        assert!(!live.requests.lock().unwrap().iter().any(|m| matches!(
+            m.as_str(),
+            "checkpoint" | "publish_prepare" | "publish_execute"
+        )));
+    });
 }
 
 #[test]

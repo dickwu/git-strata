@@ -981,5 +981,9 @@ I share `FlowDiagnostics` and `FlowError` between the runner and the
 webhook emitter. I use a closed set of optional diagnostic fields and
 default missing additions when reading older data. I keep arbitrary
 error detail and raw messages out of the event. I use the same
-`redact` credential rules for process arguments and diagnostic text.
+`redact` credential rules for process arguments and diagnostic text. I
+strip terminal escapes before matching sensitive words and mask a value
+on the next line when its credential label stands alone.
+I use `redact::CHECK_OUTPUT_TAIL` for the 8 KiB limit in the publisher,
+the RPC client and the flow runner, after masking and UTF-8 conversion.
 I leave `PushOutcome` unchanged because a no-op sends nothing.

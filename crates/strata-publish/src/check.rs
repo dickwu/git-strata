@@ -6,14 +6,13 @@ use std::process::{Command, Stdio};
 
 use serde_json::json;
 use strata_types::stage::Stage;
-use strata_types::{Code, RepoConfig, RepoPath, StrataError};
+use strata_types::{Code, RepoConfig, RepoPath, StrataError, redact};
 
 use crate::Result;
 use crate::push::err_json;
 use crate::stage::remove_layout;
 
-/// D5-style cap for the output tail in a `CheckFailed` detail.
-pub const CHECK_OUTPUT_TAIL: usize = 8 * 1024;
+pub use strata_types::redact::CHECK_OUTPUT_TAIL;
 
 /// The number of checks that ran (§3). 0 when none are configured (D3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,27 +39,42 @@ pub(crate) fn tail(bytes: &[u8]) -> String {
     }
     let text = String::from_utf8_lossy(&bytes[s..]);
     // Replacement characters for malformed bytes can expand the tail.
-    let start = text.ceil_char_boundary(text.len().saturating_sub(CHECK_OUTPUT_TAIL));
-    text[start..].to_owned()
+    redact::bound_check_output(text.into_owned())
 }
 
 /// Drain the pipe without accumulating a build's entire output in memory.
-fn read_tail(mut stream: impl Read) -> std::io::Result<Vec<u8>> {
+fn read_tail(mut stream: impl Read) -> std::io::Result<(Vec<u8>, bool)> {
     let mut out = Vec::with_capacity(2 * CHECK_OUTPUT_TAIL + 1);
+    let mut discarded = false;
     loop {
         let n = stream
             .by_ref()
             .take(CHECK_OUTPUT_TAIL as u64)
             .read_to_end(&mut out)?;
         if n < CHECK_OUTPUT_TAIL {
-            return Ok(out);
+            return Ok((out, discarded));
         }
         // Even at exact block boundaries tail() needs to distinguish a
         // truncated prefix from a stream that began on an invalid byte.
         if out.len() > CHECK_OUTPUT_TAIL {
             out.drain(..out.len() - CHECK_OUTPUT_TAIL - 1);
+            discarded = true;
         }
     }
+}
+
+fn check_output((bytes, discarded): (Vec<u8>, bool)) -> String {
+    // A lost prefix may contain the only credential label on a long line.
+    // Classify complete lines first, then apply the final UTF-8 byte budget.
+    let safe = redact::diagnostic(&String::from_utf8_lossy(&bytes));
+    let complete = if discarded {
+        safe.split_once('\n')
+            .map_or("[redacted]", |(_, rest)| rest)
+            .to_owned()
+    } else {
+        safe
+    };
+    redact::bound_check_output(complete)
 }
 
 /// The environment of every check, wherever it runs.
@@ -86,8 +100,9 @@ fn run_one(
     argv: &[String],
     cwd: &Path,
     tmp: &Path,
-) -> std::io::Result<(Option<i32>, Option<i32>, Vec<u8>)> {
-    let _stage = strata_types::stage::start_on(Stage::Check, Some(&argv.join(" ")));
+) -> std::io::Result<(Option<i32>, Option<i32>, String)> {
+    let _stage =
+        strata_types::stage::start_on(Stage::Check, Some(&redact::diagnostic(&argv.join(" "))));
     let (reader, writer) = std::io::pipe()?;
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..])
@@ -101,7 +116,13 @@ fn run_one(
     let out = read_tail(reader);
     let status = child.wait()?;
     use std::os::unix::process::ExitStatusExt;
-    Ok((status.code(), status.signal(), out?))
+    let out = out?;
+    let output = if status.success() {
+        String::new()
+    } else {
+        check_output(out)
+    };
+    Ok((status.code(), status.signal(), output))
 }
 
 /// Name of the per-publish temp dir directly under the layout root. `+` is
@@ -160,6 +181,7 @@ pub(crate) fn run_commands(
     let mut tmp: Option<std::path::PathBuf> = None;
     for (index, line) in commands.iter().enumerate() {
         let argv = argv_of(cfg, line)?;
+        let line = redact::diagnostic(line);
         let result = match &tmp {
             Some(t) => run_one(&argv, staged, t),
             None => check_tmp_dir(staged).and_then(|t| {
@@ -172,7 +194,7 @@ pub(crate) fn run_commands(
         let failed = match result {
             Ok((Some(0), _, _)) => None,
             Ok((code, signal, out)) => Some(json!({
-                "command": line, "index": index, "exit_code": code, "signal": signal, "output_tail": tail(&out),
+                "command": line, "index": index, "exit_code": code, "signal": signal, "output_tail": out,
             })),
             Err(e) => Some(
                 json!({ "command": line, "index": index, "exit_code": null, "output_tail": "", "spawn_error": e.to_string() }),
@@ -234,7 +256,7 @@ mod tests {
         for bytes in [vec![0xff; 100_000], "汉".repeat(50_000).into_bytes()] {
             let mut bytes = bytes;
             bytes.extend_from_slice(b"final diagnostic\n");
-            let kept = read_tail(bytes.as_slice()).unwrap();
+            let (kept, _) = read_tail(bytes.as_slice()).unwrap();
             assert!(kept.len() <= 2 * CHECK_OUTPUT_TAIL);
             let text = tail(&kept);
             assert!(text.len() <= CHECK_OUTPUT_TAIL);
@@ -246,7 +268,7 @@ mod tests {
         let mut bytes = vec![b'a'; CHECK_OUTPUT_TAIL - 1];
         bytes.extend_from_slice("\u{10000}".as_bytes());
         bytes.resize(2 * CHECK_OUTPUT_TAIL, b'b');
-        let kept = read_tail(bytes.as_slice()).unwrap();
+        let (kept, _) = read_tail(bytes.as_slice()).unwrap();
         assert_eq!(tail(&kept), tail(&bytes));
     }
 }

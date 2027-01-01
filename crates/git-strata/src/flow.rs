@@ -1606,7 +1606,17 @@ impl DaemonNotifier<'_> {
         {
             params["diagnostics"] = json!(diagnostics);
         }
-        call.send(&params)?;
+        match call.send(&params) {
+            Err(CallError::UnknownFlowDiagnostics(_)) if params.get("diagnostics").is_some() => {
+                // Only the old parser's refusal proves nothing ran. Keep
+                // the event ID and the call's remaining retry budget.
+                params.as_object_mut().unwrap().remove("diagnostics");
+                call.send(&params)?;
+            }
+            reply => {
+                reply?;
+            }
+        }
         Ok(())
     }
 }

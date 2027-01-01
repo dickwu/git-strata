@@ -21,27 +21,27 @@ pub(crate) fn checkout_base(chain: &PublishChain) -> Option<&CommitOid> {
 
 /// Compare with the actual post-replay tip. Omit an unavailable diagnostic
 /// without changing the push outcome.
-pub(crate) fn checkout_warning(git: &Git, top: &CommitOid) -> Option<Value> {
+pub(crate) fn checkout_warning(git: &Git, top: &CommitOid, limit: Option<u32>) -> Option<Value> {
     let (branch, local) = git.checkout_branch().ok()??;
     if local == *top {
         return None;
     }
-    let count = git.count_between(top, &local, i32::MAX as u32).ok()?;
+    let (count, shas) = git.checkout_commits(top, &local, limit).ok()?;
     if count == 0 {
         return None;
     }
-    let shas: Vec<_> = git
-        .history_between(top, &local, 5)
-        .ok()?
-        .into_iter()
-        .map(|c| c.oid)
-        .collect();
+    let lower_bound = Some(count) == limit;
+    let qualifier = if lower_bound { "at least " } else { "" };
     let noun = if count == 1 { "commit" } else { "commits" };
     let first = shas.iter().map(|c| &c.as_str()[..12]).collect::<Vec<_>>().join(", ");
-    Some(json!({
+    let mut warning = json!({
         "kind": "CheckoutCommits", "branch": branch, "count": count, "shas": shas,
-        "message": format!("The main checkout branch {branch} has {count} {noun} outside the publish chain ({first}). git-strata pushes only the publish chain."),
-    }))
+        "message": format!("The main checkout branch {branch} has {qualifier}{count} {noun} outside the publish chain ({first}). git-strata pushes only the publish chain."),
+    });
+    if lower_bound {
+        warning["count_is_lower_bound"] = json!(true);
+    }
+    Some(warning)
 }
 
 /// The commits `origin..top` of `repo`'s publish chain, one per line.

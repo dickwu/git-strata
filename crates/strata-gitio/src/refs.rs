@@ -111,7 +111,7 @@ impl Git {
             return Ok(None);
         };
         Ok(self
-            .resolve_commit(name)?
+            .resolve_commit_with(name, Opts::c().timeout(crate::command::QUERY_TIMEOUT))?
             .map(|tip| (name["refs/heads/".len()..].to_owned(), tip)))
     }
 
@@ -204,10 +204,14 @@ impl Git {
 
     /// `rev-parse --verify --quiet <rev>^{commit}`: exit 1 → None.
     pub(crate) fn resolve_commit(&self, rev: &str) -> Result<Option<CommitOid>> {
+        self.resolve_commit_with(rev, Opts::c())
+    }
+
+    fn resolve_commit_with(&self, rev: &str, opts: Opts) -> Result<Option<CommitOid>> {
         let mut c = self.repo_command();
         c.args(["rev-parse", "--verify", "--quiet", "--end-of-options"])
             .arg(format!("{rev}^{{commit}}"));
-        let out = self.run(c, Opts::c())?;
+        let out = self.run(c, opts)?;
         match out.status {
             Some(0) => Ok(Some(parse_oid(&out.stdout, "rev-parse")?)),
             Some(1) => Ok(None),

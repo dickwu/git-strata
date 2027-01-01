@@ -781,6 +781,33 @@ fn failure_projection_masks_values_and_uses_only_the_selected_check_fields() {
 }
 
 #[test]
+fn flow_diagnostics_never_echo_private_reason_values_or_clipped_credentials() {
+    for reason in ["env_canary", "var_canary", "ghp_canary"] {
+        let mut h = Harness::new();
+        let reply = json!({"ok":false, "data":null, "error":{
+            "code":"CheckFailed", "message":"refused", "detail":{
+                "reason":reason, "command":"tsc --token command-canary",
+                "exit_code":7,
+                "output_tail":format!("PASSWORD={}suffix-canary\nlast diagnostic", "x".repeat(9000)),
+            }
+        }});
+        h.script("bad", &format!("printf '%s\\n' '{reply}'; exit 1"));
+        let f = flow(
+            json!({"vars":{"val":"var_canary"}, "env":{"TOKEN":"env_canary"}}),
+            json!([scripted("bad", json!({}))]),
+        );
+        let file = h.start(&f).unwrap();
+        let event = &h.notifier.sent[0];
+        let d = event.diagnostics.as_ref().unwrap();
+        assert_eq!(d.exit_code, Some(7));
+        let message = d.error.as_ref().unwrap().message.as_deref().unwrap();
+        assert!(message.contains("tsc") && message.contains("last diagnostic"));
+        assert!(!json!(file.transitions).to_string().contains("canary"));
+        assert!(!json!(file.steps).to_string().contains("canary"));
+    }
+}
+
+#[test]
 fn abort_releases_the_flow_lock_and_fails() {
     let mut h = Harness::new();
     h.script("flaky", "exit 1");

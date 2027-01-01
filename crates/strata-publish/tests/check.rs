@@ -107,6 +107,30 @@ fn check_failed_does_not_commit() {
 }
 
 #[test]
+fn failed_check_masks_credentials_before_returning_the_bounded_tail() {
+    let fx = Fx::with(&["tool"]);
+    let (st, _) = staged(&fx, &["tool"]);
+    let fail = recorder(&fx, "typecheck", r#"
+printf 'TOKEN=%027000d' 0
+echo clipped-canary
+echo 'Authorization: Bearer header-canary'
+echo 'https://user:url-canary@example.invalid/'
+echo 'DB_PASSWORD=settings-canary'
+echo 'final diagnostic' >&2
+exit 9"#);
+    let command = format!("{fail} --token argument-canary");
+    let error = check(&cfg_with(&fx, &[command]), &st.worktree).unwrap_err();
+    assert_eq!(error.code, Code::CheckFailed);
+    assert!(!serde_json::to_string(&error).unwrap().contains("canary"));
+    let detail = error.detail.unwrap();
+    assert_eq!(detail["exit_code"], 9);
+    assert!(detail["command"].as_str().unwrap().contains("typecheck"));
+    let tail = detail["output_tail"].as_str().unwrap();
+    assert!(tail.ends_with("final diagnostic\n"));
+    assert!(tail.len() <= strata_publish::CHECK_OUTPUT_TAIL);
+}
+
+#[test]
 fn zero_checks_reports_zero_ran() {
     let fx = Fx::with(&["tool"]);
     let (st, _s) = staged(&fx, &["tool"]);
@@ -238,6 +262,54 @@ fn check_seeds_reject_escapes_oversize_files_and_changes_to_tracking_or_ignores(
     fx.sb.write(&main, "not-ignored", b"private");
     assert_eq!(reason(&seed("not-ignored").unwrap_err()), Some("not_ignored"));
     assert_eq!(fs::read(st.worktree.join("src/index.ts")).unwrap(), b"export const a = 2\n");
+}
+
+#[test]
+fn check_seed_source_must_stay_stable_during_the_copy_pass() {
+    let fx = Fx::with(&["tool"]);
+    let (st, _) = staged(&fx, &["tool"]);
+    let source = fx.main("tool").join(".DS_Store");
+    fs::write(&source, b"before").unwrap();
+    let mut cfg = cfg_with(&fx, &["true".into()]);
+    cfg.seed_files = Some(rps(&[".DS_Store", "missing-second-seed"]));
+    // Change the already inspected source while inspecting the second
+    // seed. Setting a fixed mtime makes this independent of clock resolution.
+    strata_apfs::seams::set_before_open(Some(Box::new(move |_, name| {
+        if name == "missing-second-seed" {
+            fs::write(&source, b"edited").unwrap();
+            fs::File::open(&source).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+        }
+    })));
+    let result = strata_session::seed_for_checks(&cfg, fx.git_of("tool"), &st.worktree, &st.tree);
+    strata_apfs::seams::set_before_open(None);
+    let error = result.unwrap_err();
+    assert_eq!(error.code, Code::Drift);
+    assert_eq!(reason(&error), Some("seed_changed"));
+    assert!(!st.worktree.join(".DS_Store").exists());
+}
+
+#[test]
+fn check_seed_links_cannot_form_a_second_hop_or_reach_git_metadata() {
+    let fx = Fx::with(&["tool"]);
+    let main = fx.main("tool");
+    let (st, _) = staged(&fx, &["tool"]);
+    let mut cfg = cfg_with(&fx, &["true".into()]);
+    cfg.seed_files = Some(rps(&[".DS_Store", "sub/.DS_Store"]));
+    fs::create_dir(main.join("sub")).unwrap();
+    symlink("sub/.DS_Store", main.join(".DS_Store")).unwrap();
+    symlink("../src/index.ts", main.join("sub/.DS_Store")).unwrap();
+    for _ in 0..2 {
+        let error = strata_session::seed_for_checks(&cfg, fx.git_of("tool"), &st.worktree, &st.tree).unwrap_err();
+        assert_eq!(reason(&error), Some("unsafe_seed_link"));
+        assert!(!st.worktree.join(".DS_Store").is_symlink());
+        assert!(!st.worktree.join("sub/.DS_Store").is_symlink());
+        cfg.seed_files.as_mut().unwrap().reverse();
+    }
+    fs::remove_file(main.join(".DS_Store")).unwrap();
+    symlink(".git", main.join(".DS_Store")).unwrap();
+    cfg.seed_files = Some(rps(&[".DS_Store"]));
+    let error = strata_session::seed_for_checks(&cfg, fx.git_of("tool"), &st.worktree, &st.tree).unwrap_err();
+    assert_eq!(reason(&error), Some("unsafe_seed_link"));
 }
 
 #[test]

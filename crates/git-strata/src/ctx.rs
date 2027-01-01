@@ -247,7 +247,7 @@ impl NegotiatedCall<'_> {
                 };
                 // A later parser refusal by a replacement daemon says
                 // nothing about a previous attempt with this same ID.
-                if self.method == "publish_prepare"
+                if matches!(self.method, "publish_prepare" | "webhook_emit")
                     && let Err(CallError::Failed(e)) = &reply
                     && e.detail.as_ref().is_some_and(|d| {
                         matches!(
@@ -261,7 +261,10 @@ impl NegotiatedCall<'_> {
                 reply.map_err(|e| ambiguous_is_retry_safe(e, request_id))
             })
             .map_err(|error| match (error, uncertain) {
-                (CallError::UnknownMemoryRun(_), Some(prior)) => CallError::Failed(prior),
+                (
+                    CallError::UnknownMemoryRun(_) | CallError::UnknownFlowDiagnostics(_),
+                    Some(prior),
+                ) => CallError::Failed(prior),
                 (CallError::UnknownClientField(e), _) => CallError::Failed(e),
                 (other, _) => other,
             })

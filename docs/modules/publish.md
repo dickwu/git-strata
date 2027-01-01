@@ -438,6 +438,8 @@ o = `publish_chain.origin`，c = 链顶，a = 锚点。前移只在 repo 写锁�
 
 我用同一条管道按到达顺序读取 stdout 和 stderr，在 `CheckFailed.detail`
 中保留 `command`、`exit_code` 和末尾最多 8 KiB 的 `output_tail`。
+我先对命令和输出中的凭据脱敏。读取缓冲区丢弃了开头时，我也丢弃
+保留部分的第一行，避免在凭据标签丢失后泄露它的值。
 我在进程被信号终止或没有启动时返回空退出码，并分别附上 `signal` 或
 `spawn_error`。启动失败时输出为空字符串。
 

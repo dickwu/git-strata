@@ -595,7 +595,7 @@ impl Runner<'_, '_> {
         }
         let protected = strict::protected(self.flow, index);
         let exit = exit_code(&outcome);
-        let envelope = step_envelope(&outcome.stdout_tail, &prepared.spec.env);
+        let envelope = step_envelope(&outcome.stdout_tail, &prepared.spec.env, &self.file().vars);
         let judged = judge(
             &outcome,
             envelope.as_ref(),

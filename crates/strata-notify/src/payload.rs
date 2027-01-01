@@ -181,8 +181,18 @@ pub fn build(fields: &EventFields) -> Result<Body, StrataError> {
 
 impl Payload<'_> {
     fn apply_budgets(&mut self) -> Result<(), StrataError> {
+        if matches!(self.event, "flow.parked" | "flow.failed") {
+            self.summary = self.summary.as_deref().map(redact::diagnostic);
+        }
         if let Some(d) = &mut self.diagnostics {
+            // A token can also be a syntactically valid snake_case word.
+            if d.step_reason.as_deref().is_some_and(redact::private_value) {
+                d.step_reason = None;
+            }
             if let Some(error) = &mut d.error {
+                if error.reason.as_deref().is_some_and(redact::private_value) {
+                    error.reason = None;
+                }
                 error.message = error
                     .message
                     .as_deref()
@@ -199,7 +209,7 @@ impl Payload<'_> {
                 self.truncated.push("changed_paths");
             }
             for path in &mut d.changed_paths {
-                *path = redact::path(&clean(path));
+                *path = redact::path(&clean(&redact::path(path)));
             }
             if let Some(path) = &d.log_path {
                 let expected = self

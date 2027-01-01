@@ -1,5 +1,18 @@
 //! Shared credential rules for process arguments and diagnostic text.
 
+mod clean;
+pub use clean::clean_text;
+
+/// UTF-8 byte budget shared by the producer, legacy RPC reader and flow log.
+pub const CHECK_OUTPUT_TAIL: usize = 8 * 1024;
+
+/// Apply after masking. A replacement can be longer than the original value.
+pub fn bound_check_output(mut text: String) -> String {
+    let start = text.ceil_char_boundary(text.len().saturating_sub(CHECK_OUTPUT_TAIL));
+    text.drain(..start);
+    text
+}
+
 const CREDENTIALS: &[&str] = &[
     "password",
     "passwd",
@@ -134,13 +147,19 @@ pub fn redact_argv(argv: &mut [String]) {
 }
 
 fn embedded_credential(text: &str) -> bool {
-    text.split(['/', '[', '(', '{', '<', '`']).any(private_value)
+    text.split(['/', '[', '(', '{', '<', '`', ';', '|']).any(private_value)
 }
 
 /// Keep ordinary names such as token.ts intact. A credential embedded in a
 /// path component, assignment or URL makes the whole path private.
 pub fn path(input: &str) -> String {
-    if input.contains(['=', '\n', '\r', '\t']) || private_value(input) || embedded_credential(input) {
+    let labelled = input.split('/').any(|part| {
+        part.split_whitespace().any(|word| {
+            let mask = mask_for(word, "");
+            mask.following || mask.current || (mask.credential && part != word)
+        })
+    });
+    if labelled || input.contains(['=', '\n', '\r', '\t']) || private_value(input) || embedded_credential(input) {
         "[redacted]".into()
     } else {
         input.to_owned()
@@ -150,22 +169,40 @@ pub fn path(input: &str) -> String {
 /// Unlike argv, diagnostic text has no reliable argument boundaries. Suppress
 /// the rest of the line from the first sensitive word, before clipping.
 pub fn diagnostic(text: &str) -> String {
+    let text = clean_text(text);
     if text.contains("-----BEGIN ") || text.contains("-----END ") {
         return "[redacted]".to_owned();
     }
     let mut out = String::new();
+    let mut hide_next = false;
     for line in text.lines() {
-        let short = short_options(line.split_whitespace().next().unwrap_or_default());
+        if hide_next && !line.trim().is_empty() {
+            out.push_str("[redacted]\n");
+            hide_next = false;
+            continue;
+        }
+        let mut short = "";
+        let mut rest = line;
         for part in line.split_inclusive(char::is_whitespace) {
+            rest = &rest[part.len()..];
             let word = part.trim_end();
+            if short.is_empty() {
+                short = short_options(word);
+            }
             let mask = mask_for(word, short);
             if mask.current || mask.following || mask.credential || embedded_credential(word) {
                 out.push_str("[redacted]");
+                // A label can be on its own line in indented output.
+                hide_next = (mask.following || (mask.credential && word.ends_with([':', '='])))
+                    && rest.trim().is_empty();
                 break;
             }
             out.push_str(part);
         }
         out.push('\n');
     }
-    out.trim_end().to_owned()
+    if !text.ends_with('\n') {
+        out.pop();
+    }
+    out
 }

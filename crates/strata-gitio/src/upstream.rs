@@ -1,5 +1,5 @@
 //! Bounded local-ref history reads for main-sync status. Never fetches.
-use crate::command::{Opts, Out};
+use crate::command::{Opts, Out, QUERY_TIMEOUT};
 use crate::refs::parse_oid;
 use crate::{Git, Result};
 use strata_types::CommitOid;
@@ -16,17 +16,23 @@ pub struct CommitSummary {
 impl Git {
     /// Count all commits in `base..tip`, stopping at `limit` (not first-parent).
     pub fn count_between(&self, base: &CommitOid, tip: &CommitOid, limit: u32) -> Result<u32> {
+        self.count_with(base, tip, Some(limit), Opts::c())
+    }
+
+    fn count_with(
+        &self,
+        base: &CommitOid,
+        tip: &CommitOid,
+        limit: Option<u32>,
+        opts: Opts,
+    ) -> Result<u32> {
         let mut c = self.repo_command();
-        c.args([
-            "rev-list",
-            "--count",
-            &format!("--max-count={limit}"),
-            tip.as_str(),
-            "--not",
-            base.as_str(),
-            "--",
-        ]);
-        let out = self.run(c, Opts::c())?;
+        c.args(["rev-list", "--count"]);
+        if let Some(limit) = limit {
+            c.arg(format!("--max-count={limit}"));
+        }
+        c.args([tip.as_str(), "--not", base.as_str(), "--"]);
+        let out = self.run(c, opts)?;
         if !out.ok() {
             return Err(self.missing_commit_or(&[base, tip], "rev-list", &out));
         }
@@ -34,6 +40,44 @@ impl Git {
             .trim()
             .parse()
             .map_err(|_| crate::command::failed("rev-list count", &out))
+    }
+
+    /// Best-effort checkout diagnostic. Read only IDs, never commit text.
+    /// Five or fewer commits need just one walk. Doctor caps the second walk.
+    pub fn checkout_commits(
+        &self,
+        base: &CommitOid,
+        tip: &CommitOid,
+        limit: Option<u32>,
+    ) -> Result<(u32, Vec<CommitOid>)> {
+        let mut c = self.repo_command();
+        c.args([
+            "rev-list",
+            &format!("--max-count={}", limit.unwrap_or(6).min(6)),
+            tip.as_str(),
+            "--not",
+            base.as_str(),
+            "--",
+        ]);
+        let out = self.run(c, Opts::c().timeout(QUERY_TIMEOUT))?;
+        if !out.ok() {
+            return Err(crate::command::failed("rev-list", &out));
+        }
+        let mut ids = out
+            .stdout
+            .split(|&b| b == b'\n')
+            .filter(|id| !id.is_empty());
+        let sample = ids
+            .by_ref()
+            .take(5)
+            .map(|id| parse_oid(id, "rev-list"))
+            .collect::<Result<Vec<_>>>()?;
+        let count = if ids.next().is_some() {
+            self.count_with(base, tip, limit, Opts::c().timeout(QUERY_TIMEOUT))?
+        } else {
+            sample.len() as u32
+        };
+        Ok((count, sample))
     }
 
     /// At most `limit` commits, including merge parents. NUL separators keep

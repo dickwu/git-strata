@@ -1397,6 +1397,8 @@ directory and file-only transport policy to Git and its upload-pack child.
 
 I resolve `symbolic-ref --quiet HEAD` in the configured checkout and read
 the resulting local branch tip. I skip detached or unborn branches.
-I compare the tip with the published commit using `count_between` and
-`history_between` across all parents. I return only the newest five IDs
-in the warning and leave the checkout, its index and its refs untouched.
+I compare the tip with the published commit across all parents using
+`checkout_commits`. I read up to six IDs with `rev-list` and return up to
+five. Only a sixth ID requires a separate count. I use the query timeout
+and cap the doctor count at 1,001. I leave the checkout, its index and its
+refs untouched.

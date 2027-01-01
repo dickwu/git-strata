@@ -188,6 +188,7 @@ fn flow_stops_send_signed_diagnostics_for_the_failed_attempt_only() {
     let flow = |test: &str| {
         let f = json!({"name":"diagnose", "schema_version":1, "repo":"tool",
             "strict_publish":{"paths":{"tool":["typecheck.sh"]}, "tests":["test"]},
+            "vars":{"value":"plain-var-canary"}, "env":{"SERVICE":"plain-env-canary"},
             "defaults":{"error_policy":"abort"},
             "steps":[
                 {"name":"test","run":test,"env":{"OUTPUT_NAME":"filename-canary"}},
@@ -202,7 +203,7 @@ fn flow_stops_send_signed_diagnostics_for_the_failed_attempt_only() {
     live.serve_with_background(|_| {
         let session = live.new_session("hook-diag", "tool");
         support::live::write(&live.ws(&session, "tool"), "typecheck.sh",
-            b"echo first-line\nprintf '%010000d' 1\necho\necho 'Authorization: Bearer auth-canary'\necho 'https://u:url-canary@host.invalid/private'\necho final-diagnostic\nexit 23\n");
+            b"echo first-line\nprintf '%010000d' 1\necho\necho 'Authorization: Bearer auth-canary'\necho 'https://u:url-canary@host.invalid/private'\necho 'plain-var-canary plain-env-canary'\necho final-diagnostic\nexit 23\n");
         let args = ["flow","run","diagnose","--session",session.as_str()];
         flow("echo generated > tsconfig.tsbuildinfo; touch \"$OUTPUT_NAME\"; exit 2");
         let parked = live.run(&args);
@@ -239,8 +240,13 @@ fn flow_stops_send_signed_diagnostics_for_the_failed_attempt_only() {
         let path = Path::new(body["log_path"].as_str().unwrap());
         assert!(path.is_file() && path.ends_with("steps/03-publish/run.log"));
         assert!(body.get("changed_paths").is_none());
-        for hidden in ["first-line", "ghp_command_canary", "auth-canary", "url-canary", KEY, TOKEN] {
+        let log = fs::read_to_string(path).unwrap();
+        let status = live.run(&["flow", "status", body["run_id"].as_str().unwrap()]).ok();
+        for hidden in ["first-line", "ghp_command_canary", "auth-canary", "url-canary", "plain-var-canary", "plain-env-canary", KEY, TOKEN] {
             assert!(!body.to_string().contains(hidden), "leaked {hidden}");
+            assert!(!failed.stdout.contains(hidden), "CLI leaked {hidden}");
+            assert!(!log.contains(hidden), "publish log leaked {hidden}");
+            assert!(!status.to_string().contains(hidden), "status leaked {hidden}");
         }
     });
 }

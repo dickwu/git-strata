@@ -17,7 +17,6 @@ mod model;
 mod reference;
 pub mod run;
 pub mod runner;
-mod sanitize;
 mod state;
 mod template;
 mod validate;
@@ -26,7 +25,7 @@ mod when;
 pub use merge::{AssembledFlow, Layers, assemble, builtin_defaults, deep_merge, is_builtin};
 pub use model::*;
 pub use reference::VariableRef;
-pub use sanitize::clean_text;
+pub use strata_types::redact::clean_text;
 pub use state::{
     EVENT_COMPLETED, EVENT_FAILED, EVENT_PARKED, EVENT_REVIEW_BLOCKED, EVENT_STEP_COMPLETED,
     EVENT_WAITING_HUMAN, Reason, RunState, check_transition,

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use strata_types::{Code, StrataError};
+use strata_types::{Code, StrataError, redact};
 
 mod deadline;
 pub mod deps;
@@ -43,6 +43,8 @@ pub enum CallError {
     UnknownClientField(StrataError),
     /// A legacy prepare parser rejected the optional run locator before dispatch.
     UnknownMemoryRun(StrataError),
+    /// A replacement daemon rejected the optional flow diagnostic before dispatch.
+    UnknownFlowDiagnostics(StrataError),
     Timeout {
         method: String,
         waited: Duration,
@@ -58,7 +60,8 @@ impl CallError {
             CallError::Down(e)
             | CallError::Failed(e)
             | CallError::UnknownClientField(e)
-            | CallError::UnknownMemoryRun(e) => e,
+            | CallError::UnknownMemoryRun(e)
+            | CallError::UnknownFlowDiagnostics(e) => e,
             CallError::Timeout {
                 method,
                 waited,
@@ -622,11 +625,23 @@ pub fn parse_reply(method: &str, id: &str, reply: &str) -> Result<Value, CallErr
     }
     // A handler's InvalidInput can carry the same message and detail as
     // a normalized RPC error. Only the raw parser envelope proves refusal.
-    if method == "publish_prepare"
-        && v["ok"] == false
+    let parser_refusal = v["ok"] == false
         && v["error"]["rpc"] == "Failed"
         && v["error"].as_object().is_some_and(|e| e.len() == 2)
-        && v.get("data").is_none()
+        && v.get("data").is_none();
+    if parser_refusal && method == "webhook_emit" {
+        let message = error
+            .message
+            .strip_prefix("webhook_emit: ")
+            .unwrap_or(&error.message);
+        if message == "unknown field `diagnostics`"
+            || message.starts_with("unknown field `diagnostics`, expected one of ")
+        {
+            return Err(CallError::UnknownFlowDiagnostics(error));
+        }
+    }
+    if parser_refusal
+        && method == "publish_prepare"
         && matches!(
             error
                 .message
@@ -642,10 +657,36 @@ pub fn parse_reply(method: &str, id: &str, reply: &str) -> Result<Value, CallErr
     Err(CallError::Failed(error))
 }
 
-/// The reply's error: a `StrataError` as is; the RPC-level names
+/// Older daemons can return an unmasked check, either directly or as
+/// the cause of a cleanup error. Keep the surrounding outcome unchanged.
+fn mask_check(err: &mut Value) {
+    if err["code"] == "Unknown"
+        && let Some(cause) = err.get_mut("detail").and_then(|d| d.get_mut("cause"))
+    {
+        mask_check(cause);
+    }
+    if err["code"] != "CheckFailed" {
+        return;
+    }
+    if let Some(command) = err["detail"]["command"].as_str() {
+        let safe = redact::diagnostic(command);
+        if let Some(message) = err["message"].as_str() {
+            // Older messages can quote the full original command.
+            err["message"] = Value::String(redact::diagnostic(&message.replace(command, &safe)));
+        }
+        err["detail"]["command"] = Value::String(safe);
+    }
+    if let Some(Value::String(output)) = err.get_mut("detail").and_then(|d| d.get_mut("output_tail"))
+    {
+        *output = redact::bound_check_output(redact::diagnostic(output));
+    }
+}
+
+/// The reply's error, with check diagnostics masked. The RPC-level names
 /// (`UnknownMethod`, `Failed`) become `InvalidInput` (D7).
 fn reply_error(method: &str, err: Option<&Value>) -> StrataError {
-    let err = err.cloned().unwrap_or(Value::Null);
+    let mut err = err.cloned().unwrap_or(Value::Null);
+    mask_check(&mut err);
     let message = err
         .get("message")
         .and_then(Value::as_str)

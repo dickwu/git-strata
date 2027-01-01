@@ -561,6 +561,14 @@ fn non_tty_refused_before_prompt() {
         );
         once(&["push", "app"]).ok();
         assert_eq!(origin_main(&lv), next, "push did not move origin");
+        // A locally equal chain still goes through the explicit push gate.
+        let prompted = log.shown().len();
+        let seen = lv.requests.lock().unwrap().len();
+        let refused = lv.run(&["push", "app"]);
+        assert_eq!(refused.err_code(), "NotTty");
+        assert_ne!(refused.code, 0);
+        assert_eq!(log.shown().len(), prompted);
+        assert_eq!(lv.requests.lock().unwrap().len(), seen);
         let equal = once(&["push", "app"]);
         assert_eq!(equal.code, 0, "{equal:?}");
         assert_eq!(equal.ok()["status"], "noop");

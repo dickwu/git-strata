@@ -814,7 +814,7 @@ is listed, the worst first, at most 20 (`omitted` counts the rest).
 | | `memory` | I check only the requested repo or tracked repos of a named active session. I leave `memory_cleanup`, `memory_identity`, `memory_manifest` and `memory_read_limit` for owner inspection. A missing edition on first use passes as `empty`. |
 | | `fetch` | `fetch_failed`, `no_tracking_ref` |
 | | `chain` | `unpushed`, `chain_diverged`, `chain_rewound`, `no_tracking_ref` |
-| | `checkout_commits` | For `outside_publish_chain` I report `evidence.branch`, `count` and `shas` to the human. |
+| | `checkout_commits` | For `outside_publish_chain` I report `evidence.branch`, `count` and `shas` to the human. With `count_is_lower_bound: true` I report at least 1,001 commits. |
 | `session:S` | `state` | `create_interrupted`, `rm_interrupted`, `state_unknown` |
 | | `leftovers` | `add_leftover`: what a failed `add` left |
 | `workspace:S/R` | `files` | `workspace_missing`, `git_file_missing`, `shadow_missing`, `shadow_invalid`, `move_failed` |

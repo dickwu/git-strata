@@ -183,8 +183,9 @@ Main-sync 的 `sync` 参数是 `{session?: string|null, cwd?: string|null, repos
 
 我用 `webhook.flow_diagnostics` 声明 `webhook_emit` 的可选参数 `diagnostics`，缺省时保持原有请求。
 我只为 `flow.parked` 和 `flow.failed` 把其中的字段加到 v1 载荷顶层。
-我验证错误码和原因（无效时返回 `InvalidInput` / `webhook_diagnostics`），
-再对消息脱敏、限制路径数量并检查 JSON 转义后的字节数。我保留 4095 字节的上限和 `truncated`。
+我验证错误码和原因（无效时返回 `InvalidInput` / `webhook_diagnostics`）。
+我在裁剪前对消息、摘要和路径脱敏，并移除形似凭据的原因字段值。
+我限制路径数量并检查 JSON 转义后的字节数。我保留 4095 字节的上限和 `truncated`。
 我不打开步骤日志。[字段与预算](../../skills/git-strata/reference.md#outbound-webhooks)
 
 - `webhook_emit` 只接受可订阅的事件。`event_id` 为 8–64 个 `[A-Za-z0-9._-]`，缺省生成 `evt-` 加 26 个随机小写 base32 字符。`hooks` 缺省或为空时选全部。`state` 为 `queued`、`deduped`、`rate_limited` 或 `skipped`（`why` 为 `disabled` 或 `not_subscribed`）；没有匹配时 `deliveries` 为空。`sync` 和 `dry_run` 缺省均为 false。`sync` 等待新入队各项的第一次尝试，返回 `delivered`、`retrying` 或 `rejected`；总共至多等约 11 秒，超时、停机或 drain 时未得到结果的仍报 `queued`，不撤销投递。`dry_run` 优先，只预览裁剪后的 `body`（JSON 对象），不入队，`deliveries` 为空。
@@ -2679,7 +2680,8 @@ I use the [publish seed policy](publish.md#55-检查) for configured
 checks, including checks of the replayed tip before a headless push.
 I build the private index first, then supply ignored, untracked files
 from the main checkout. I report `command`, `exit_code` and up to
-8 KiB of `output_tail` on `CheckFailed`.
+8 KiB of `output_tail` on `CheckFailed`. I mask credentials in the command
+and output before I record the error.
 
 **`publish_status`** waits for no queue and no lock, fetches nothing and writes
 nothing. It also answers for a plan that is running, done or past its expiry,

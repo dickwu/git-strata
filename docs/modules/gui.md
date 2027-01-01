@@ -111,6 +111,10 @@ desktop 放在核心 workspace 之外（`exclude`）的理由：核心的 `cargo
 
 ### 3.1 strata-client 的契约
 
+我在解析旧 daemon 的 `CheckFailed` 时，对命令、引用该命令的错误消息和
+输出末尾脱敏。我在脱敏后保留最多 8 KiB 的 UTF-8 输出。清理失败时，
+我同样处理 `detail.cause` 中的检查错误，并保留外层 `Unknown`。
+
 **纯**：只有线协议、错误映射和数据类型，没有文件系统、没有 store、没有 git。分两步长出来：
 
 **P0（机械抽取，行为零变化）**：把 `crates/git-strata/src/rpc.rs` 原样搬过去，cli 的 `rpc.rs` 改成一行 re-export，cli 其它文件一个字不改（rebase 友好）。
