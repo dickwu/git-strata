@@ -83,18 +83,16 @@ fn emit(ctx: &Ctx, mut args: WebhookEmitArgs) -> Result<Envelope> {
     let action = (args.gate.is_some() || args.action.is_some() || args.resume.is_some()).then(
         || json!({"gate": args.gate, "command": args.action, "resume": args.resume, "see": null}),
     );
-    let data = ctx.call(
-        "webhook_emit",
-        json!({
-            "event": args.event, "hooks": args.hooks, "event_id": args.event_id,
-            "run_id": args.run_id, "flow": args.flow, "session": args.session,
-            "ticket": args.ticket, "step": args.step, "status": args.status,
-            "reason": args.reason, "action_required": action, "verdict": verdict,
-            "handoff_manifest": handoff_manifest,
-            "summary": summary, "sync": args.sync, "dry_run": args.dry_run,
-        }),
-        Kind::Write,
-    )?;
+    let mut params = json!({
+        "event": args.event, "hooks": args.hooks, "event_id": args.event_id,
+        "run_id": args.run_id, "flow": args.flow, "session": args.session,
+        "ticket": args.ticket, "step": args.step, "status": args.status,
+        "reason": args.reason, "action_required": action, "verdict": verdict,
+        "handoff_manifest": handoff_manifest,
+        "summary": summary, "sync": args.sync, "dry_run": args.dry_run,
+    });
+    mask_stop_text(&args.event, &mut params);
+    let data = ctx.call("webhook_emit", params, Kind::Write)?;
     // Previews and events with no subscribers also have empty deliveries.
     // A config error while checking for this notice must not fail a successful RPC.
     if data["deliveries"].as_array().is_some_and(Vec::is_empty)
@@ -103,6 +101,18 @@ fn emit(ctx: &Ctx, mut args: WebhookEmitArgs) -> Result<Envelope> {
         eprintln!("note: no webhooks configured");
     }
     Ok(Envelope::ok(data))
+}
+
+// These display fields predate diagnostics. A legacy daemon receives them
+// even if the optional parameter is omitted or refused before dispatch.
+pub(crate) fn mask_stop_text(event: &str, params: &mut Value) {
+    if matches!(event, strata_flow::EVENT_PARKED | strata_flow::EVENT_FAILED) {
+        for field in ["/reason", "/summary", "/verdict/summary"] {
+            if let Some(Value::String(text)) = params.pointer_mut(field) {
+                *text = strata_types::redact::diagnostic(text);
+            }
+        }
+    }
 }
 
 // Refuse oversized files rather than silently sending a prefix. Bound the read

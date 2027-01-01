@@ -184,7 +184,8 @@ Main-sync 的 `sync` 参数是 `{session?: string|null, cwd?: string|null, repos
 我用 `webhook.flow_diagnostics` 声明 `webhook_emit` 的可选参数 `diagnostics`，缺省时保持原有请求。
 我只为 `flow.parked` 和 `flow.failed` 把其中的字段加到 v1 载荷顶层。
 我验证错误码和原因（无效时返回 `InvalidInput` / `webhook_diagnostics`）。
-我在裁剪前对消息、摘要和路径脱敏，并移除形似凭据的原因字段值。
+我在裁剪前对消息、路径、运行原因、摘要和评审结论中的摘要脱敏。
+我先逐行遮盖凭据，再合并各行，并移除诊断中形似凭据的原因字段值。
 我限制路径数量并检查 JSON 转义后的字节数。我保留 4095 字节的上限和 `truncated`。
 我不打开步骤日志。[字段与预算](../../skills/git-strata/reference.md#outbound-webhooks)
 

@@ -121,17 +121,7 @@ pub fn parse_envelope(stdout_tail: &[u8]) -> Option<Envelope> {
                 code,
                 reason: text("reason").filter(|r| snake_word(r)).map(str::to_owned),
                 command: text("command").filter(|c| label(c)).map(str::to_owned),
-                no_commit_after_human: detail.is_none_or(|d| match d.get("state") {
-                    Some(state) => state == "Equal",
-                    // A guarded push without a tip reports just the repo.
-                    // The publish no-change response carries its base.
-                    None => {
-                        d.get("branch").is_none()
-                            && (d.get("repo").is_none()
-                                || d.get("base").is_some()
-                                || d["reason"] == "nothing_to_publish")
-                    }
-                }),
+                no_commit_after_human: code == Some(Code::NoCommit) && no_change(detail),
                 private_reason: false,
                 message: match check {
                     Some(c) => Message::Check(Box::new(c)),
@@ -144,6 +134,28 @@ pub fn parse_envelope(stdout_tail: &[u8]) -> Option<Envelope> {
     Some(Envelope { ok, data, error })
 }
 
+// Legacy publishes can omit detail. Once a child supplies a diagnostic,
+// require positive evidence: a nested flow_step_failed also has no branch
+// or repo, but its outer NoCommit is still a failure.
+fn no_change(detail: Option<&Value>) -> bool {
+    let Some(d) = detail.filter(|v| !v.is_null()) else {
+        return true;
+    };
+    if let Some(state) = d.get("state") {
+        return state == "Equal" && d.get("reason").is_none();
+    }
+    if d.get("branch").is_some() {
+        return false;
+    }
+    if let Some(reason) = d.get("reason") {
+        return reason == "nothing_to_publish";
+    }
+    d.as_object().is_some_and(|fields| fields.is_empty())
+        || d["base"]
+            .as_str()
+            .is_some_and(|base| strata_types::CommitOid::try_from(base.to_owned()).is_ok())
+}
+
 // Replace known values before clipping. A sentinel prevents one replacement
 // from expanding another when a variable happens to match part of the marker.
 fn mask<'a>(raw: &str, values: impl Iterator<Item = &'a String>) -> String {
@@ -154,7 +166,27 @@ fn mask<'a>(raw: &str, values: impl Iterator<Item = &'a String>) -> String {
     values.sort_unstable_by_key(|v| std::cmp::Reverse(v.len()));
     for value in values {
         let clean = crate::clean_text(value);
-        if !clean.is_empty() && text.contains(&clean) {
+        if clean.is_empty() || !text.contains(&clean) {
+            continue;
+        }
+        // A short switch such as CI=1 must not erase the digits of a
+        // compiler error code. Still hide the literal as a separate word.
+        if clean.len() < 4 && clean.bytes().all(|c| c.is_ascii_alphanumeric()) {
+            let mut masked = String::new();
+            let mut start = 0;
+            for (at, _) in text.match_indices(&clean) {
+                let end = at + clean.len();
+                if !text[..at].ends_with(char::is_alphanumeric)
+                    && !text[end..].starts_with(char::is_alphanumeric)
+                {
+                    masked.push_str(&text[start..at]);
+                    masked.push('\0');
+                    start = end;
+                }
+            }
+            masked.push_str(&text[start..]);
+            text = masked;
+        } else {
             text = text.replace(&clean, "\0");
         }
     }
@@ -250,7 +282,11 @@ pub struct CheckFailure {
     pub repo: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signal: Option<i32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "spawn_error"
+    )]
     pub spawn_error: Option<String>,
 }
 
@@ -265,13 +301,19 @@ impl CheckFailure {
 }
 
 fn check_command<'de, D: serde::Deserializer<'de>>(input: D) -> Result<String, D::Error> {
-    Ok(redact::diagnostic(&String::deserialize(input)?))
+    Ok(redact::check_command(&String::deserialize(input)?))
+}
+
+fn spawn_error<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
+    Ok(Option::<String>::deserialize(input)?
+        .as_deref()
+        .map(redact::diagnostic))
 }
 
 // Older daemons returned raw output and capped bytes before UTF-8 decoding.
 // Redact first so clipping cannot remove a credential's label.
 fn check_tail<'de, D: serde::Deserializer<'de>>(input: D) -> Result<String, D::Error> {
-    Ok(redact::bound_check_output(check_command(input)?))
+    Ok(redact::received_check_output(&String::deserialize(input)?))
 }
 
 impl fmt::Debug for CheckFailure {
@@ -321,15 +363,7 @@ impl StepError {
         let message = if let Some(check) = self.check() {
             let mut command = safe(&check.command);
             command.truncate(command.floor_char_boundary(384));
-            // A full legacy tail may start in the middle of a credential
-            // (up to three extra bytes dropped to align UTF-8). Only
-            // complete lines from that tail may leave the machine.
-            let output = &check.output_tail;
-            let tail = safe(if output.len() >= redact::CHECK_OUTPUT_TAIL - 3 {
-                output.split_once('\n').map_or("", |(_, rest)| rest)
-            } else {
-                output
-            });
+            let tail = safe(&check.output_tail);
             let start = tail.ceil_char_boundary(tail.len().saturating_sub(512));
             format!("Check `{command}` failed. {}", &tail[start..])
         } else if matches!(self.message, Message::Candidate(_)) {

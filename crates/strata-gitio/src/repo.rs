@@ -3,11 +3,12 @@
 use std::ffi::OsString;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 use serde_json::json;
 use strata_types::Code;
 
-use crate::command::{Opts, base_command, failed, run};
+use crate::command::{Opts, QUERY_TIMEOUT, base_command, failed, run};
 use crate::err::{errd, path_str};
 use crate::seams::Seams;
 use crate::{FETCH_TIMEOUT, Git, Inner, MIN_GIT_VERSION, Result};
@@ -37,13 +38,17 @@ pub(crate) fn check_version(text: &str) -> Result<(u32, u32)> {
     Ok((major, minor))
 }
 
-fn ensure_version(seams: &Seams, env: &[(OsString, Option<OsString>)]) -> Result<()> {
+fn ensure_version(
+    seams: &Seams,
+    env: &[(OsString, Option<OsString>)],
+    deadline: Option<Instant>,
+) -> Result<()> {
     if GIT_VERSION.get().is_some() {
         return Ok(());
     }
     let mut cmd = base_command(env);
     cmd.arg("version");
-    let out = run(seams, cmd, Opts::c())?;
+    let out = run(seams, cmd, Opts::c().until(deadline)?)?;
     if !out.ok() {
         return Err(failed("version", &out));
     }
@@ -53,8 +58,16 @@ fn ensure_version(seams: &Seams, env: &[(OsString, Option<OsString>)]) -> Result
 }
 
 pub(crate) fn open_impl(root: &Path, env: Vec<(OsString, Option<OsString>)>) -> Result<Git> {
+    open_until(root, env, None)
+}
+
+fn open_until(
+    root: &Path,
+    env: Vec<(OsString, Option<OsString>)>,
+    deadline: Option<Instant>,
+) -> Result<Git> {
     let seams = Arc::new(Seams::default());
-    ensure_version(&seams, &env)?;
+    ensure_version(&seams, &env, deadline)?;
 
     let root_real = match std::fs::canonicalize(root) {
         Ok(r) => r,
@@ -77,7 +90,7 @@ pub(crate) fn open_impl(root: &Path, env: Vec<(OsString, Option<OsString>)>) -> 
         "--git-common-dir",
         "--show-object-format",
     ]);
-    let out = run(&seams, cmd, Opts::c())?;
+    let out = run(&seams, cmd, Opts::c().until(deadline)?)?;
     let not_repo = |why: String| errd(Code::InvalidInput, why, json!({ "path": path_str(root) }));
     if !out.ok() {
         return Err(not_repo(format!(
@@ -110,7 +123,7 @@ pub(crate) fn open_impl(root: &Path, env: Vec<(OsString, Option<OsString>)>) -> 
         "--get-regexp",
         r"^(strata\.shadow|extensions\.refstorage)$",
     ]);
-    let out = run(&seams, cmd, Opts::c())?;
+    let out = run(&seams, cmd, Opts::c().until(deadline)?)?;
     match out.status {
         Some(0) | Some(1) => {}
         _ => return Err(failed("config", &out)),
@@ -162,7 +175,10 @@ pub(crate) fn open_impl(root: &Path, env: Vec<(OsString, Option<OsString>)>) -> 
         cache: Mutex::new(Default::default()),
         seams,
     };
-    Ok(Git { inner: Arc::new(inner) })
+    Ok(Git {
+        inner: Arc::new(inner),
+        query_deadline: deadline,
+    })
 }
 
 impl Git {
@@ -171,11 +187,24 @@ impl Git {
     pub fn open(root: &Path) -> Result<Git> {
         open_impl(root, Vec::new())
     }
+
+    /// One best-effort diagnostic. Discovery, ref reads and history queries
+    /// share the same Git subprocess budget, including any error handling.
+    pub fn open_for_query(root: &Path) -> Result<Git> {
+        open_until(root, Vec::new(), Some(Instant::now() + QUERY_TIMEOUT))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exhausted_query_budget_stops_discovery_before_spawning_git() {
+        let root = tempfile::tempdir().unwrap();
+        let e = open_until(root.path(), Vec::new(), Some(Instant::now())).unwrap_err();
+        assert_eq!(e.detail.unwrap()["reason"], "timeout");
+    }
 
     #[test]
     fn old_git_is_unsupported() {

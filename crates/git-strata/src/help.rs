@@ -145,7 +145,7 @@ const ERRORS: &str = "ERRORS (code -> what an agent does)
   NoSuchSession stale_cwd  cd back to the live workspace path in detail.fix
   Busy client_timeout  request not dispatched or read-only; back off before retrying
   Unknown client_timeout  request sent; inspect status, never replay, gc or rm
-  NoCommit           nothing to do; not a failure
+  NoCommit           I check the chain. Only an Equal push returns noop.
   HeadMoved (sync)    read the fresh report; re-resolve with its target/generation
                      (or --keep after review); at most five retries
   HeadMoved (other)   re-read status; do not loop
@@ -1071,11 +1071,10 @@ EXAMPLE
 pub const FLOW_AFTER: &str =
     "A flow is JSON: <config dir>/flows/NAME.json, then the main checkout's
 .git-strata/flows/NAME.json, then repos/branches overrides, then --var/--skip.
-Steps run as children with stdin /dev/null and no TTY. A gated command
-(publish, push, deps approve) stops the run at waiting_human: give the human
-data.command, then run git-strata flow resume RUN_ID. So does a deps gate
-while a proposal is pending, and a review_loop whose reviewer answers
-blocked. flow status needs no daemon.
+Steps run as children with stdin /dev/null and no TTY. I see waiting_human
+for a gated command (publish, push, deps approve), a pending proposal at
+a deps gate or a blocked review. I give the human error.detail.command
+when present and follow error.detail.resume. I can read flow status offline.
 ";
 
 pub const FLOW_RUN_AFTER: &str = "ORDER
@@ -1136,8 +1135,9 @@ pub const FLOW_RESUME_AFTER: &str =
 Busy flow_running. A stale step whose process group is alive: Busy
 flow_step_still_running (pgid). A finished run: InvalidInput flow_finished.
 --rerun/--skip name the step the run stopped at; --abort ends it as failed.
-Strict tests, review and gate publish cannot be skipped. Resume a strict
-publish gate in a terminal to recheck and confirm the same plan.
+I cannot skip strict tests, review or the publish gate. I resume in a terminal
+to confirm the same plan only when publication pushes to a repo with
+publish.push = true and publish.confirm = true.
 A run started with --queue waits its turn again, unless it still holds the
 lock. Outcomes are the same envelopes as flow run.
   git-strata flow resume r-k3q7xm2abc

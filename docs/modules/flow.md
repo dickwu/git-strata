@@ -213,13 +213,16 @@ attempt's exit or error to a later cutoff, lock wait or manual abort.
 
 I copy only the error code, short reason and bounded redacted message
 from a failed child. I mask rendered environment and flow variable
-values before projection. I apply the shared argument and credential
+values before projection. On resume I reconstruct the step environment
+before reporting changed paths. If I cannot render it, I hide the names
+and keep the count. I apply the shared argument and credential
 rules before clipping. I keep the full local check detail out of the
 event, including any spawn error. I read older records without these fields.
 
 On an ordinary rerun after a human gate I accept a legacy `NoCommit`
 for an unchanged publish or an explicitly `Equal` push. I keep missing
 or non-equal push states, timeouts and signals on the failure path.
+I also preserve a nested `flow_step_failed` even if its code is `NoCommit`.
 
 ### Inspecting a completed strict flow
 

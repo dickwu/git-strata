@@ -51,6 +51,40 @@ fn checkout_warning_reads_only_ids_and_caps_doctor_history() {
 }
 
 #[test]
+fn failed_checkout_count_does_not_start_unbounded_missing_commit_probes() {
+    let sb = Sandbox::new();
+    let repo = sb.init_repo("main");
+    let git = sb.open(&repo);
+    let base = oid(&sb.head(&repo));
+    let tip = oid(&empty_commit(&sb, &repo, "extra"));
+    let bin = sb.path("bin");
+    fs::create_dir(&bin).unwrap();
+    let wrapper = bin.join("git");
+    fs::write(
+        &wrapper,
+        format!(
+            r#"#!/bin/sh
+case "$*" in
+  *--count*) exit 1 ;;
+  *rev-list*) for i in 1 2 3 4 5 6; do echo {tip}; done ;;
+  *) exit 1 ;;
+esac
+"#
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    git.set_env("PATH", Some(bin.as_os_str()));
+    for cap in [None, Some(1001)] {
+        git.take_git_calls();
+        assert!(git.checkout_commits(&base, &tip, cap).is_err());
+        let calls = git.take_git_calls();
+        assert_eq!(calls.len(), 2);
+        assert!(find_call(&calls, "rev-parse").is_none());
+    }
+}
+
+#[test]
 fn option_like_arguments_are_refused_not_executed() {
     let sb = Sandbox::new();
     let repo = sb.init_repo("main");

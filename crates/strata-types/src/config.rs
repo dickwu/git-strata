@@ -1296,7 +1296,7 @@ fn is_word_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
 }
 
-fn split_command(line: &str) -> Result<Vec<String>, ()> {
+pub(crate) fn split_command(line: &str) -> Result<Vec<String>, ()> {
     if line.is_empty() {
         return Err(());
     }

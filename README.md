@@ -1292,9 +1292,10 @@ billing-api `.env` and front `.env.local`.
   eligible seeds into the private check directory, using the candidate's
   tracked files and ignore rules. I cap each check seed at 16 MiB and
   reject escaping links, chains of links and paths into `.git`.
-  I skip missing sources and refuse files that change during copying.
-  I use only trusted checks because they can read local settings. I can disable all seeds
-  with `seed_files = []`.
+  I skip missing sources. I reject edits and replacements during copying
+  even when an editor preserves the file size and modification time.
+  I use only trusted checks because they can read local settings. I can
+  disable all seeds with `seed_files = []`.
 - **Kept current.** Every 2 s (`SEED_REFRESH_EVERY`) the daemon re-clones a
   seed copy whose main-checkout source changed, as long as the copy is still
   exactly what strata wrote (size + mtime, recorded in the store at `new` and
@@ -1527,8 +1528,10 @@ For `flow.parked` and `flow.failed` I can read the step reason, exit code
 or signal, plan ID, local log path and changed input paths in the
 [webhook body](skills/git-strata/reference.md#outbound-webhooks). For
 `CheckFailed` I mask credentials in the command and output before saving
-the failure and sending a shorter excerpt. I still keep sensitive data
-out of check output because unlabelled values can escape detection.
+the failure and sending a shorter excerpt. I omit the first line of an
+older daemon's full output tail because it may start inside a credential.
+I still keep sensitive data out of check output because unlabelled values
+can escape detection.
 
 The desktop app lists the configured webhooks in a session's detail: the host
 each one posts to, its events, whether it is on, and how its last delivery went.
@@ -1788,7 +1791,8 @@ I check `data.warnings[]` even on a no-op. A `CheckoutCommits` warning names
 the checked-out branch, the count and up to five newest SHAs outside the
 publish chain. Only that chain goes to origin. I can also see this warning
 in `git-strata doctor --repo REPO` as `checkout_commits`. In doctor I stop
-counting at 1,001 and mark that count as a lower bound.
+counting at 1,001 and mark that count as a lower bound. I skip the warning
+if the optional Git queries time out. I keep the original push result.
 
 A repo with `publish.push = false` keeps its published commits on
 `refs/strata/publish/<branch>` until `git-strata push`. When someone else

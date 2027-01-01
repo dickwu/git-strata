@@ -275,17 +275,21 @@ fn changed_inputs(
         .filter(|p| !std::path::Path::new(p).is_absolute())
         .take(20)
     {
+        let path = crate::clean_text(path);
         let mut values = file
             .vars
             .values()
             .chain(env.into_iter().flat_map(crate::envelope::private_values));
-        let path = if values.any(|v| {
-            !v.is_empty()
-                && (path.split('/').any(|part| part == v) || (v.len() >= 4 && path.contains(v)))
-        }) {
+        let path = if env.is_none()
+            || values.any(|v| {
+                let v = crate::clean_text(v);
+                !v.is_empty()
+                    && (path.split('/').any(|part| part == v)
+                        || (v.len() >= 4 && path.contains(&v)))
+            }) {
             "[redacted]".to_owned()
         } else {
-            strata_types::redact::path(&crate::clean_text(path))
+            strata_types::redact::path(&path)
         };
         if path.len() > budget {
             break;
@@ -322,6 +326,22 @@ pub(super) fn change_summary(d: &FlowDiagnostics, exit: Option<Exit>) -> String 
 impl Runner<'_, '_> {
     pub(super) fn candidate_root(&self, version: &CandidateVersion) -> PathBuf {
         candidate_root(&self.context.layout, version)
+    }
+
+    // A pre-command verification on resume and a host-side publish gate
+    // have no prepared child. If rendering fails, omit private details.
+    fn diagnostic_env(&mut self, index: u8) -> Option<BTreeMap<String, String>> {
+        let step = &self.flow.steps[usize::from(index) - 1];
+        let review = step
+            .review_loop
+            .as_ref()
+            .map(|r| super::review::inner_step(step, &r.review));
+        let step = review.as_ref().unwrap_or(step);
+        if self.flow.env.is_empty() && step.env.is_empty() {
+            return Some(BTreeMap::new());
+        }
+        let vars = self.step_vars(index, step).ok()?;
+        self.child_env(index, step, &vars).ok()
     }
 
     /// There is no candidate yet. Use the source context, as for a pre-wait.
@@ -655,7 +675,8 @@ impl Runner<'_, '_> {
                     .strict_failure(index, attempt, "candidate_changed", error)
                     .map(Some);
             }
-            return self.discard(index, error, None, None).map(Some);
+            let env = self.diagnostic_env(index);
+            return self.discard(index, error, None, env.as_ref()).map(Some);
         }
         if publish {
             if !self.recorded_review(&evidence, ReviewVerdictStatus::Approved) {
@@ -729,10 +750,11 @@ impl Runner<'_, '_> {
         }
         let mut reported = StepError::of_error(&error);
         if reason == "candidate_changed" {
+            let env = self.diagnostic_env(index);
             reported.message = crate::envelope::Message::Candidate(Box::new(changed_inputs(
                 &error,
                 self.file(),
-                None,
+                env.as_ref(),
             )));
         }
         if error.code == Code::CheckFailed
@@ -742,17 +764,11 @@ impl Runner<'_, '_> {
             // A publish gate runs through the host, without the ordinary
             // child envelope. Apply the same masking before saving or logging.
             if let Some(check) = &mut reported.detail {
-                let env = if self.flow.env.is_empty() && step.env.is_empty() {
-                    Ok(BTreeMap::new())
-                } else {
-                    self.step_vars(index, step)
-                        .and_then(|vars| self.child_env(index, step, &vars))
-                };
-                match env {
-                    Ok(env) => check.mask_values(
+                match self.diagnostic_env(index) {
+                    Some(env) => check.mask_values(
                         crate::envelope::private_values(&env).chain(self.file().vars.values()),
                     ),
-                    Err(_) => {
+                    None => {
                         check.command = "[redacted]".into();
                         check.output_tail = "[redacted]".into();
                         check.spawn_error = None;

@@ -148,7 +148,9 @@ fn add_checkout_warning(config: Option<&Config>, name: &RepoName, data: &mut Val
     let Some(rc) = config.and_then(|c| c.repos.get(name)) else {
         return;
     };
-    let Ok(git) = Git::open(&rc.path) else { return };
+    let Ok(git) = Git::open_for_query(&rc.path) else {
+        return;
+    };
     let top = data
         .get("commit")
         .and_then(|v| serde_json::from_value(v.clone()).ok())

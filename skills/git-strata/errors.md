@@ -269,6 +269,9 @@ If a publish check parks or fails the run, I read `detail.command`,
 `flow status RUN_ID` under `runs[].steps[].error.detail`. I keep the output
 private. I treat the masked command and output as sensitive even after
 redaction. I expect a shorter excerpt in configured failure webhooks.
+I may lose the first line of an older daemon's full output tail if its
+credential label could have been cut off. On resume I treat nested
+`flow_step_failed` errors as failures even when the code is `NoCommit`.
 For `detail.step_reason: "candidate_changed"`, I inspect `detail.step`,
 `changed_paths` (up to 20), `changed_path_count` and `exit_code` or `signal`.
 I use `detail.plan_id` for the discarded plan and `data.plan_id` for the

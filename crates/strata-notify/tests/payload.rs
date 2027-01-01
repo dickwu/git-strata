@@ -167,6 +167,25 @@ fn stopped_events_mask_credential_shaped_labels_and_paths_before_clipping() {
 }
 
 #[test]
+fn stopped_events_mask_run_reasons_and_verdict_summaries_before_joining_lines() {
+    let mut fields = example();
+    fields.reason = Some("ghp_run_canary".into());
+    fields.summary = Some("PASSWORD=summary-canary\nuseful summary".into());
+    fields.verdict = Some(VerdictBrief {
+        summary: Some("Authorization: Bearer verdict-canary\nuseful verdict".into()),
+        ..review()
+    });
+    for event in ["flow.failed", "flow.parked"] {
+        fields.event = event.into();
+        let body = build(&fields).unwrap();
+        let value = checked(&body);
+        assert!(!body.json.contains("canary"), "{}", body.json);
+        assert_eq!(value["summary"], "[redacted] useful summary");
+        assert_eq!(value["verdict"]["summary"], "[redacted] useful verdict");
+    }
+}
+
+#[test]
 fn maximum_stop_fields_still_fit_the_signed_body() {
     let mut fields = large(900);
     fields.event = "flow.parked".into();
@@ -196,6 +215,37 @@ fn maximum_stop_fields_still_fit_the_signed_body() {
     assert_eq!(v["exit_code"], i32::MAX);
     assert_eq!(v["error"]["code"], "InvalidInput");
     assert_eq!(v["plan_id"], "plan-abcdefgh");
+    assert_eq!(build(&fields).unwrap().json, body.json);
+}
+
+#[test]
+fn the_body_budget_includes_mask_expansion_and_json_escaping() {
+    let mut fields = large(700);
+    fields.event = "flow.failed".into();
+    fields.diagnostics = Some(FlowDiagnostics {
+        step_reason: Some("publish_failed".into()),
+        exit_code: Some(23),
+        changed_paths: vec!["A=b".into(); 20],
+        changed_path_count: Some(20),
+        error: Some(FlowError {
+            code: "CheckFailed".into(),
+            reason: None,
+            message: Some(format!("{}{}", "A=b\n".repeat(220), "\"".repeat(40))),
+        }),
+        ..Default::default()
+    });
+    let body = build(&fields).unwrap();
+    let value = checked(&body);
+    assert_eq!(value["exit_code"], 23);
+    assert_eq!(value["error"]["code"], "CheckFailed");
+    assert!(!body.json.contains("A=b"));
+    assert_eq!(
+        body.clipped
+            .iter()
+            .filter(|&&key| key == "error.message")
+            .count(),
+        1
+    );
     assert_eq!(build(&fields).unwrap().json, body.json);
 }
 

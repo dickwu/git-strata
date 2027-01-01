@@ -111,9 +111,10 @@ desktop 放在核心 workspace 之外（`exclude`）的理由：核心的 `cargo
 
 ### 3.1 strata-client 的契约
 
-我在解析旧 daemon 的 `CheckFailed` 时，对命令、引用该命令的错误消息和
-输出末尾脱敏。我在脱敏后保留最多 8 KiB 的 UTF-8 输出。清理失败时，
-我同样处理 `detail.cause` 中的检查错误，并保留外层 `Unknown`。
+我在解析旧 daemon 的 `CheckFailed` 时，分别对命令、错误消息、启动错误和
+输出末尾脱敏。输出达到旧版截断长度时，我先判定首行可能缺少凭据标签，
+再对其余行脱敏。清理失败时，我同样处理嵌套在 `detail.cause` 中的检查错误，
+并保留外层 `Unknown`。
 
 **纯**：只有线协议、错误映射和数据类型，没有文件系统、没有 store、没有 git。分两步长出来：
 

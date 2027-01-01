@@ -1599,6 +1599,9 @@ impl DaemonNotifier<'_> {
             "verdict": verdict, "handoff_manifest": handoff_manifest,
             "summary": notice.summary, "sync": false, "dry_run": false,
         });
+        // An exhausted review can also send the same verdict to a
+        // review.blocked subscriber. Mask both copies of that transition.
+        crate::webhook::mask_stop_text(notice.event, &mut params);
         let mut call = self.ctx.begin_call("webhook_emit", Kind::Write, None)?;
         if matches!(event, strata_flow::EVENT_PARKED | strata_flow::EVENT_FAILED)
             && let Some(diagnostics) = notice.diagnostics

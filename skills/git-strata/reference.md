@@ -534,8 +534,9 @@ for the attempt (for example `candidate_changed`, `exit_status` or
   `CheckFailed` I include up to 384 bytes of the check command and the
   last 512 bytes of redacted output in that message.
 - I check `truncated` for fields shortened or dropped to fit 4,095 bytes.
-  I keep secrets out of commands and output because redaction can miss
-  unlabelled values. I send the original event shape to older daemons.
+  I mask the run reason, summary and verdict summary even when I send the
+  original event shape to an older daemon. I keep secrets out of commands
+  and output because redaction can miss unlabelled values.
 
 Use the same `--event-id` (8–64 `[A-Za-z0-9._-]` characters) for the same event;
 the daemon deduplicates per hook for up to 24 h. Otherwise it generates `evt-`
@@ -814,7 +815,7 @@ is listed, the worst first, at most 20 (`omitted` counts the rest).
 | | `memory` | I check only the requested repo or tracked repos of a named active session. I leave `memory_cleanup`, `memory_identity`, `memory_manifest` and `memory_read_limit` for owner inspection. A missing edition on first use passes as `empty`. |
 | | `fetch` | `fetch_failed`, `no_tracking_ref` |
 | | `chain` | `unpushed`, `chain_diverged`, `chain_rewound`, `no_tracking_ref` |
-| | `checkout_commits` | For `outside_publish_chain` I report `evidence.branch`, `count` and `shas` to the human. With `count_is_lower_bound: true` I report at least 1,001 commits. |
+| | `checkout_commits` | For `outside_publish_chain` I report `evidence.branch`, `count` and `shas` to the human. With `count_is_lower_bound: true` I report at least 1,001 commits. I treat this warning as optional because the comparison can time out. |
 | `session:S` | `state` | `create_interrupted`, `rm_interrupted`, `state_unknown` |
 | | `leftovers` | `add_leftover`: what a failed `add` left |
 | `workspace:S/R` | `files` | `workspace_missing`, `git_file_missing`, `shadow_missing`, `shadow_invalid`, `move_failed` |

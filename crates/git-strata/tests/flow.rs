@@ -591,7 +591,12 @@ fn transitions_are_sent_through_webhook_emit_and_overrides_only_narrow() {
 fn stopped_flow_survives_a_legacy_webhook_parser_after_the_feature_probe() {
     use std::io::Write;
     use std::sync::atomic::{AtomicBool, Ordering};
-    for (parser_refusal, lost_reply) in [(true, false), (false, false), (true, true)] {
+    for (parser_refusal, lost_reply, lost_fallback) in [
+        (true, false, false),
+        (false, false, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
         let home = with_store();
         let mut config = fs::OpenOptions::new()
             .append(true)
@@ -609,6 +614,7 @@ fn stopped_flow_survives_a_legacy_webhook_parser_after_the_feature_probe() {
             flow("stop", json!({}), json!([{"name":"bad","run":"exit 2"}])),
         );
         let drop_first = AtomicBool::new(lost_reply);
+        let drop_fallback = AtomicBool::new(lost_fallback);
         let daemon = FakeDaemon::start(&home.socket(), move |q| {
             let id = &q["id"];
             if q["method"] == "daemon_status" {
@@ -633,6 +639,9 @@ fn stopped_flow_survives_a_legacy_webhook_parser_after_the_feature_probe() {
                 };
                 return json!({"id":id,"ok":false,"error":error});
             }
+            if drop_fallback.swap(false, Ordering::SeqCst) {
+                return Value::Null;
+            }
             json!({"id":id,"ok":true,"data":{"event_id":q["params"]["event_id"]}})
         });
         let out = home.run(&["flow", "run", "stop"]);
@@ -640,7 +649,7 @@ fn stopped_flow_survives_a_legacy_webhook_parser_after_the_feature_probe() {
         let requests = daemon.operations();
         assert_eq!(
             requests.len(),
-            1 + usize::from(parser_refusal),
+            1 + usize::from(parser_refusal) + usize::from(lost_fallback),
             "{requests:#?}"
         );
         assert_eq!(requests[0]["params"]["diagnostics"]["exit_code"], 2);
@@ -658,6 +667,12 @@ fn stopped_flow_survives_a_legacy_webhook_parser_after_the_feature_probe() {
             original.as_object_mut().unwrap().remove("diagnostics");
             assert_eq!(original, requests[1]["params"]);
             assert_ne!(requests[0]["request_id"], requests[1]["request_id"]);
+            if lost_fallback {
+                // A transport retry of the fallback uses the same durable
+                // request and event IDs. No second logical event is created.
+                assert_eq!(requests[1]["request_id"], requests[2]["request_id"]);
+                assert_eq!(original, requests[2]["params"]);
+            }
         } else {
             assert_eq!(sent, "pending");
         }

@@ -1400,5 +1400,7 @@ the resulting local branch tip. I skip detached or unborn branches.
 I compare the tip with the published commit across all parents using
 `checkout_commits`. I read up to six IDs with `rev-list` and return up to
 five. Only a sixth ID requires a separate count. I use the query timeout
-and cap the doctor count at 1,001. I leave the checkout, its index and its
-refs untouched.
+and cap the doctor count at 1,001. If the count fails, I return the error
+without further commit lookups. After push I use `Git::open_for_query`
+to share a single ten-second Git budget across discovery, ref resolution
+and history reads. I leave the checkout, its index and its refs untouched.

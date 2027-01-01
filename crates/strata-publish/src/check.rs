@@ -39,7 +39,8 @@ pub(crate) fn tail(bytes: &[u8]) -> String {
     }
     let text = String::from_utf8_lossy(&bytes[s..]);
     // Replacement characters for malformed bytes can expand the tail.
-    redact::bound_check_output(text.into_owned())
+    let start = text.ceil_char_boundary(text.len().saturating_sub(CHECK_OUTPUT_TAIL));
+    text[start..].to_owned()
 }
 
 /// Drain the pipe without accumulating a build's entire output in memory.
@@ -98,11 +99,11 @@ pub(crate) fn private_env(cmd: &mut Command, tmp: &Path) {
 /// closed, stdout and stderr captured in one pipe in order of arrival.
 fn run_one(
     argv: &[String],
+    display: &str,
     cwd: &Path,
     tmp: &Path,
 ) -> std::io::Result<(Option<i32>, Option<i32>, String)> {
-    let _stage =
-        strata_types::stage::start_on(Stage::Check, Some(&redact::diagnostic(&argv.join(" "))));
+    let _stage = strata_types::stage::start_on(Stage::Check, Some(display));
     let (reader, writer) = std::io::pipe()?;
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..])
@@ -181,11 +182,11 @@ pub(crate) fn run_commands(
     let mut tmp: Option<std::path::PathBuf> = None;
     for (index, line) in commands.iter().enumerate() {
         let argv = argv_of(cfg, line)?;
-        let line = redact::diagnostic(line);
+        let line = redact::check_command(line);
         let result = match &tmp {
-            Some(t) => run_one(&argv, staged, t),
+            Some(t) => run_one(&argv, &line, staged, t),
             None => check_tmp_dir(staged).and_then(|t| {
-                let r = run_one(&argv, staged, &t);
+                let r = run_one(&argv, &line, staged, &t);
                 tmp = Some(t);
                 r
             }),
@@ -197,7 +198,7 @@ pub(crate) fn run_commands(
                 "command": line, "index": index, "exit_code": code, "signal": signal, "output_tail": out,
             })),
             Err(e) => Some(
-                json!({ "command": line, "index": index, "exit_code": null, "output_tail": "", "spawn_error": e.to_string() }),
+                json!({ "command": line, "index": index, "exit_code": null, "output_tail": "", "spawn_error": redact::diagnostic(&e.to_string()) }),
             ),
         };
         if let Some(mut detail) = failed {

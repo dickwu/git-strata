@@ -481,6 +481,43 @@ fn webhook_test_credential_failures_keep_diagnostic_without_posting() {
 }
 
 #[test]
+fn stopped_event_text_is_masked_before_a_legacy_daemon_gets_the_request() {
+    let home = Home::new();
+    let daemon = FakeDaemon::start(&home.socket(), |q| {
+        if q["method"] == "daemon_status" {
+            return json!({"id":q["id"], "ok":true, "data":{"features":["webhook.emit"]}});
+        }
+        json!({"id":q["id"], "ok":true, "data":{"deliveries":[]}})
+    });
+    let verdict = json!({
+        "schema_version":1, "kind":"review", "round":1, "scope":"code",
+        "status":"changes_requested", "blocking":1, "summary":"--password verdict-canary\nfix it"
+    });
+    fs::write(home.path().join("verdict.json"), verdict.to_string()).unwrap();
+    home.run(&[
+        "webhook",
+        "emit",
+        "--event",
+        "flow.parked",
+        "--dry-run",
+        "--summary",
+        "TOKEN=summary-canary\nneeds review",
+        "--reason",
+        "ghp_reason_canary",
+        "--verdict-file",
+        "verdict.json",
+    ])
+    .ok();
+    let requests = daemon.operations();
+    assert_eq!(requests.len(), 1);
+    let params = &requests[0]["params"];
+    assert!(!params.to_string().contains("canary"), "{params}");
+    assert_eq!(params["verdict"]["summary"], "[redacted]\nfix it");
+    assert_eq!(params["summary"], "[redacted]\nneeds review");
+    assert!(params.get("diagnostics").is_none());
+}
+
+#[test]
 fn webhook_dry_run_projects_explicit_files_without_inferring_a_run() {
     let (live, listener) = fixture();
     let home = live.home.path();

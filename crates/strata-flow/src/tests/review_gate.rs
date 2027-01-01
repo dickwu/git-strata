@@ -998,7 +998,10 @@ fn strict_unknown_command_preserves_the_inspection_gate_before_rebuilding() {
     let mut h = Harness::new();
     let mut f = strict_flow(&h);
     let unknown = crate::tests::fixture::envelope("Unknown", None, None);
-    f.steps[0].run = Some(format!("echo dirty > file; echo '{unknown}'; exit 1"));
+    f.steps[0].env.insert("OUTPUT_NAME".into(), "file".into());
+    f.steps[0].run = Some(format!(
+        "echo dirty > \"$OUTPUT_NAME\"; echo '{unknown}'; exit 1"
+    ));
     let stopped = h.start_with(&f, with_session()).unwrap();
     assert_eq!(stopped.wait.unwrap().reason, Reason::OutcomeUnknown);
     assert_eq!(h.host.plans.len(), 1);
@@ -1010,6 +1013,14 @@ fn strict_unknown_command_preserves_the_inspection_gate_before_rebuilding() {
         rebuilt.steps[0].reason.as_deref(),
         Some("candidate_changed")
     );
+    // Drift was checked before preparing another child on resume. Its
+    // environment still has to be masked in the saved transition.
+    let notice = h.notifier.sent.last().unwrap();
+    assert_eq!(
+        notice.diagnostics.as_ref().unwrap().changed_paths,
+        ["[redacted]"]
+    );
+    assert!(!notice.summary.as_deref().unwrap().contains("src/hub/file"));
     assert_eq!(h.host.plans.len(), 2);
     assert!(h.host.published.is_empty());
 }

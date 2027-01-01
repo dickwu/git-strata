@@ -51,7 +51,7 @@ enum Ran {
 
 /// The step with an inner command in place of its own, so that the
 /// variables, `cwd`, environment and timeout are those of `review` or `fix`.
-fn inner_step(step: &Step, command: &ReviewCommand) -> Step {
+pub(super) fn inner_step(step: &Step, command: &ReviewCommand) -> Step {
     let mut env = step.env.clone();
     env.extend(command.env.iter().map(|(k, v)| (k.clone(), v.clone())));
     Step {

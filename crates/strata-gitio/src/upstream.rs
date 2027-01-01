@@ -32,8 +32,14 @@ impl Git {
             c.arg(format!("--max-count={limit}"));
         }
         c.args([tip.as_str(), "--not", base.as_str(), "--"]);
+        let diagnostic = opts.timeout.is_some();
         let out = self.run(c, opts)?;
         if !out.ok() {
+            // Only the ordinary count distinguishes a missing commit. The
+            // optional checkout warning must not start untimed follow-ups.
+            if diagnostic {
+                return Err(crate::command::failed("rev-list", &out));
+            }
             return Err(self.missing_commit_or(&[base, tip], "rev-list", &out));
         }
         String::from_utf8_lossy(&out.stdout)

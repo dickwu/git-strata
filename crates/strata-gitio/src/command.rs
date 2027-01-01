@@ -65,6 +65,20 @@ impl Opts {
         self.timeout = Some(t);
         self
     }
+    pub(crate) fn until(mut self, deadline: Option<Instant>) -> Result<Opts> {
+        if let Some(end) = deadline {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(errd(
+                    Code::Unknown,
+                    "git query timed out",
+                    json!({"reason":"timeout"}),
+                ));
+            }
+            self.timeout = Some(self.timeout.map_or(left, |t| t.min(left)));
+        }
+        Ok(self)
+    }
     pub(crate) fn stdin(mut self, b: Vec<u8>) -> Opts {
         self.stdin = Some(b);
         self
@@ -388,7 +402,7 @@ impl Git {
     }
 
     pub(crate) fn run(&self, cmd: Command, opts: Opts) -> Result<Out> {
-        run(&self.inner.seams, cmd, opts)
+        run(&self.inner.seams, cmd, opts.until(self.query_deadline)?)
     }
 
     /// Value of one of this handle's env overrides, falling back to the

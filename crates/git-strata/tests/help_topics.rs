@@ -198,6 +198,23 @@ fn publish_help_data_names_closed_and_auto_close() {
     );
 }
 
+#[test]
+fn help_distinguishes_equal_pushes_and_guarded_strict_publication() {
+    let home = Home::new();
+    let errors = one_line(&home, &["help", "errors"]);
+    assert!(
+        errors.contains("Only an Equal push returns noop"),
+        "{errors}"
+    );
+    let flow = one_line(&home, &["flow", "--help"]);
+    assert!(flow.contains("error.detail.command"), "{flow}");
+    let resume = one_line(&home, &["flow", "resume", "--help"]);
+    assert!(
+        resume.contains("publish.push = true") && resume.contains("publish.confirm = true"),
+        "{resume}"
+    );
+}
+
 /// Every command p1-autoclose's reasons and notes tell an agent or a human to run.
 #[test]
 fn note_commands_parse() {

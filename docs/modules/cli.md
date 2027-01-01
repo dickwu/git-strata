@@ -1362,7 +1362,10 @@ terminal: steps get stdin `/dev/null`, so a gated command (`publish`, `push`,
   for the next runner.
   On `flow.parked` and `flow.failed` I send the transition's optional
   `diagnostics` with [capability negotiation](../upgrade-wire.md#flow-webhook-diagnostics).
-  I keep these fields out of a companion `review.blocked` event.
+  I mask credentials in the run reason, summary and verdict summary before
+  the RPC, including when the peer only accepts the original fields.
+  I omit `diagnostics` from a companion `review.blocked` event and keep
+  its verdict summary masked.
 - **Outcomes.** stdout is one envelope when the runner stops; progress
   (event and step names only) goes to stderr. `data` is always
   `{run_id, state, handoff_dir, step, events}`, `events` being the events
@@ -1601,7 +1604,9 @@ branch contains commits outside the publish chain. I include `branch`,
 `count`, up to five newest full `shas` and a message. I use the commit
 reported by the push, including after a replay. For a missing or behind
 chain I compare with origin to avoid warning about commits already there.
-I skip an unavailable comparison. I never push, replay or move checkout
+I give the optional Git commands after push a shared ten-second budget
+including repository discovery and ref reads. I skip an unavailable
+comparison. I never push, replay or move checkout
 commits as a result of this check. In `doctor` I report an independent
 `checkout_commits` warning with reason `outside_publish_chain`. I report the
 chain first, then count at most 1,001 checkout commits in doctor. At that

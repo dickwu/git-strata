@@ -141,11 +141,11 @@ pub fn build(fields: &EventFields) -> Result<Body, StrataError> {
         ticket: fields.ticket.clone(),
         step: fields.step.as_deref(),
         status: fields.status.as_deref(),
-        reason: fields.reason.as_deref().map(clean),
+        reason: fields.reason.clone(),
         action_required: fields.action_required.clone(),
         verdict: fields.verdict.clone().map(Verdict::Full),
         handoff_manifest: fields.handoff_manifest.as_deref(),
-        summary: fields.summary.as_deref().map(clean),
+        summary: fields.summary.clone(),
         diagnostics: fields
             .diagnostics
             .as_ref()
@@ -181,9 +181,18 @@ pub fn build(fields: &EventFields) -> Result<Body, StrataError> {
 
 impl Payload<'_> {
     fn apply_budgets(&mut self) -> Result<(), StrataError> {
-        if matches!(self.event, "flow.parked" | "flow.failed") {
-            self.summary = self.summary.as_deref().map(redact::diagnostic);
-        }
+        let stopped = matches!(self.event, "flow.parked" | "flow.failed");
+        let display = |text: &str| {
+            if stopped {
+                // Mask individual lines before joining them, then check the
+                // final text in case cleanup brought a label and value together.
+                redact::diagnostic(&clean(&redact::diagnostic(text)))
+            } else {
+                clean(text)
+            }
+        };
+        self.summary = self.summary.as_deref().map(display);
+        self.reason = self.reason.as_deref().map(display);
         if let Some(d) = &mut self.diagnostics {
             // A token can also be a syntactically valid snake_case word.
             if d.step_reason.as_deref().is_some_and(redact::private_value) {
@@ -193,10 +202,7 @@ impl Payload<'_> {
                 if error.reason.as_deref().is_some_and(redact::private_value) {
                     error.reason = None;
                 }
-                error.message = error
-                    .message
-                    .as_deref()
-                    .map(|s| redact::diagnostic(&clean(&redact::diagnostic(s))));
+                error.message = error.message.as_deref().map(display);
                 if clip(&mut error.message, 1024) {
                     self.truncated.push("error.message");
                 }
@@ -239,7 +245,7 @@ impl Payload<'_> {
             self.truncated.push("reason");
         }
         if let Some(Verdict::Full(v)) = &mut self.verdict {
-            v.summary = v.summary.as_deref().map(clean);
+            v.summary = v.summary.as_deref().map(display);
             if clip(&mut v.summary, 256) {
                 self.truncated.push("verdict.summary");
             }

@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use strata_apfs::{FileKind, IoSide, classify_io_error};
+use strata_apfs::{Attrs, FileKind, IoSide, classify_io_error};
 use strata_gitio::Git;
 use strata_types::{Code, RepoConfig, RepoPath, StrataError, TreeOid};
 
@@ -60,11 +60,39 @@ impl From<&SeedRecord> for strata_store::SeedRow {
 /// which seed entries of `cfg` are copied from main checkout `main`. Read
 /// only. Explicit entries that fail a rule are refused; candidates are
 /// skipped silently.
-pub fn seed_plan(cfg: &RepoConfig, git: &Git, main: &Path, base: &Path, tree: &TreeOid) -> Result<Vec<SeedSource>> {
-    plan(cfg, git, main, base, tree, false)
+pub fn seed_plan(
+    cfg: &RepoConfig,
+    git: &Git,
+    main: &Path,
+    base: &Path,
+    tree: &TreeOid,
+) -> Result<Vec<SeedSource>> {
+    Ok(plan(cfg, git, main, base, tree, false)?
+        .into_iter()
+        .map(|(path, attrs)| {
+            let link = match attrs.kind {
+                FileKind::Symlink { target } => Some(target),
+                _ => None,
+            };
+            SeedSource {
+                source: main.join(path.as_str()),
+                path,
+                link,
+                size: attrs.size,
+                source_mtime: attrs.mtime,
+            }
+        })
+        .collect())
 }
 
-fn plan(cfg: &RepoConfig, git: &Git, main: &Path, base: &Path, tree: &TreeOid, checks: bool) -> Result<Vec<SeedSource>> {
+fn plan(
+    cfg: &RepoConfig,
+    git: &Git,
+    main: &Path,
+    base: &Path,
+    tree: &TreeOid,
+    checks: bool,
+) -> Result<Vec<(RepoPath, Attrs)>> {
     let (entries, explicit) = cfg.seed_files();
     let case_sensitive = strata_apfs::volume_caps(base)?.case_sensitive;
     let key = |p: &RepoPath| if case_sensitive { p.as_str().to_string() } else { strata_apfs::case_fold_key(p.as_str()) };
@@ -96,7 +124,6 @@ fn plan(cfg: &RepoConfig, git: &Git, main: &Path, base: &Path, tree: &TreeOid, c
         if checks && git_metadata(p) {
             fail!(Code::InvalidInput, format!("seed file {p} names git metadata"), json!({ "reason": "git_metadata" }));
         }
-        let src = main.join(p.as_str());
         let attrs = match strata_apfs::attrs_of(main, p) {
             Ok(attrs) => attrs,
             Err(e) if e.code == Code::NoSuchPath => continue,
@@ -108,10 +135,9 @@ fn plan(cfg: &RepoConfig, git: &Git, main: &Path, base: &Path, tree: &TreeOid, c
             Err(e) => return Err(e),
         };
         let size = attrs.size;
-        let mtime = attrs.mtime;
-        let link = match attrs.kind {
-            FileKind::File => None,
-            FileKind::Symlink { target } if target.to_str().is_some() => Some(target),
+        match &attrs.kind {
+            FileKind::File => {}
+            FileKind::Symlink { target } if target.to_str().is_some() => {}
             FileKind::Symlink { .. } => fail!(
                 Code::InvalidInput,
                 format!("seed file {p}: its link target is not UTF-8"),
@@ -194,28 +220,39 @@ fn plan(cfg: &RepoConfig, git: &Git, main: &Path, base: &Path, tree: &TreeOid, c
         }
 
         // 5.
-        plan.push(SeedSource { path: p.clone(), source: src, link, size, source_mtime: mtime });
+        plan.push((p.clone(), attrs));
     }
-    if !checks || !plan.iter().any(|s| s.link.is_some()) {
+    if !checks {
         return Ok(plan);
     }
     // A missing target can itself be another seed link. Check the complete
     // set before creating anything, independent of configuration order.
-    let links: BTreeSet<_> = plan.iter().filter(|s| s.link.is_some()).map(|s| key(&s.path)).collect();
+    let links: BTreeSet<_> = plan
+        .iter()
+        .filter(|(_, a)| matches!(a.kind, FileKind::Symlink { .. }))
+        .map(|(p, _)| key(p))
+        .collect();
+    if links.is_empty() {
+        return Ok(plan);
+    }
     let mut safe = Vec::with_capacity(plan.len());
-    for seed in plan {
-        let p = &seed.path;
-        if let Some(target) = &seed.link
-            && !check_link(base, p, target, &|q| links.contains(&key(q)))?
+    for (p, attrs) in plan {
+        if let FileKind::Symlink { target } = &attrs.kind
+            && !check_link(base, &p, target, &|q| links.contains(&key(q)))?
         {
             if explicit {
-                return Err(StrataError::new(Code::InvalidInput, format!("seed link {p} must stay in the checked tree"))
-                    .with_detail(json!({"field":"seed_files", "rule":"seed_files", "index":first[&key(p)],
-                        "path":p, "reason":"unsafe_seed_link"})));
+                return Err(StrataError::new(
+                    Code::InvalidInput,
+                    format!("seed link {p} must stay in the checked tree"),
+                )
+                .with_detail(
+                    json!({"field":"seed_files", "rule":"seed_files", "index":first[&key(&p)],
+                        "path":p, "reason":"unsafe_seed_link"}),
+                ));
             }
             continue;
         }
-        safe.push(seed);
+        safe.push((p, attrs));
     }
     Ok(safe)
 }
@@ -229,34 +266,46 @@ const CHECK_SEED_LIMIT: u64 = 16 * 1024 * 1024;
 /// ignore rules and tracked files decide which local files may be supplied.
 pub fn seed_for_checks(cfg: &RepoConfig, git: &Git, dir: &Path, tree: &TreeOid) -> Result<Vec<RepoPath>> {
     let seeds = plan(cfg, git, &cfg.path, dir, tree, true)?;
-    for seed in &seeds {
-        let p = &seed.path;
+    for (p, planned) in &seeds {
+        let changed = || {
+            StrataError::new(
+                Code::Drift,
+                format!("seed file {p} changed while being copied"),
+            )
+            .with_detail(json!({ "reason": "seed_changed", "path": p }))
+        };
         if let Some(parent) = ancestors(p).last() {
             strata_apfs::mkdir_rooted(dir, parent, 0o755, true)?;
         }
-        if let Some(target) = &seed.link {
+        if let FileKind::Symlink { target } = &planned.kind {
+            if strata_apfs::attrs_of(&cfg.path, p)? != *planned {
+                return Err(changed());
+            }
             strata_apfs::symlink_rooted(dir, p, target.as_os_str())?;
             continue;
         }
         let src = strata_apfs::open_rooted_file(&cfg.path, p)?;
-        let metadata = || src.metadata().map_err(|e| classify_io_error(&e, IoSide::Read, &seed.source));
-        let changed = || StrataError::new(Code::Drift, format!("seed file {p} changed while being copied"))
-            .with_detail(json!({ "reason": "seed_changed", "path": p }));
-        let before = metadata()?;
-        if before.len() != seed.size || mtime_of(&before) != seed.source_mtime {
-            return Err(changed());
-        }
-        let mut dst = strata_apfs::create_file_rooted(dir, p, before.mode() & 0o700)?;
-        let n = std::io::copy(&mut (&src).take(seed.size), &mut dst)
-            .map_err(|e| classify_io_error(&e, IoSide::Write, &dir.join(p.as_str())))?;
-        let after = metadata()?;
-        if n != seed.size || after.len() != n || mtime_of(&after) != seed.source_mtime
-            || (after.ctime(), after.ctime_nsec()) != (before.ctime(), before.ctime_nsec())
+        // An editor can preserve size and mtime across an atomic save.
+        // Bind the open descriptor to the original inspection, then check
+        // the rooted pathname again in case it moved during the copy.
+        let before = src
+            .metadata()
+            .map_err(|e| classify_io_error(&e, IoSide::Read, &cfg.path.join(p.as_str())))?;
+        if before.ino() != planned.inode
+            || before.len() != planned.size
+            || mtime_of(&before) != planned.mtime
+            || crate::activity::ctime_ns(&before) != ns_of(planned.ctime)
         {
             return Err(changed());
         }
+        let mut dst = strata_apfs::create_file_rooted(dir, p, before.mode() & 0o700)?;
+        let n = std::io::copy(&mut src.take(planned.size), &mut dst)
+            .map_err(|e| classify_io_error(&e, IoSide::Write, &dir.join(p.as_str())))?;
+        if n != planned.size || strata_apfs::attrs_of(&cfg.path, p)? != *planned {
+            return Err(changed());
+        }
     }
-    Ok(seeds.into_iter().map(|seed| seed.path).collect())
+    Ok(seeds.into_iter().map(|(path, _)| path).collect())
 }
 
 fn git_metadata(p: &RepoPath) -> bool {
@@ -266,13 +315,35 @@ fn git_metadata(p: &RepoPath) -> bool {
 /// A link can go up from its own parent, but never above the repo or
 /// through a second link in the candidate. Do not resolve it on the host.
 fn check_link(dir: &Path, path: &RepoPath, target: &Path, planned_link: &dyn Fn(&RepoPath) -> bool) -> Result<bool> {
+    let safe = |at: &Path, directory: bool| {
+        let Ok(p) = RepoPath::try_from(at.to_string_lossy().into_owned()) else {
+            return Ok(false);
+        };
+        if git_metadata(&p) || planned_link(&p) || ancestors(&p).iter().any(planned_link) {
+            return Ok(false);
+        }
+        match strata_apfs::attrs_of(dir, &p) {
+            Ok(a) => Ok(if directory {
+                a.kind == FileKind::Dir
+            } else {
+                a.kind == FileKind::File
+            }),
+            Err(e) if e.code == Code::NoSuchPath => Ok(!directory),
+            Err(e) if e.code == Code::NotDirectory => Ok(false),
+            Err(e) => Err(e),
+        }
+    };
     let mut at = PathBuf::from(path.as_str());
     at.pop();
     let mut descending = false;
     for component in target.components() {
         match component {
             Component::CurDir => {}
-            Component::ParentDir if !descending && at.pop() => {}
+            // Never lexically erase a possible link, including a planned
+            // link, from an interior "dir/.." pair.
+            Component::ParentDir if (!descending || safe(&at, true)?) && at.pop() => {
+                descending = false;
+            }
             Component::Normal(name) => {
                 descending = true;
                 at.push(name);
@@ -280,16 +351,7 @@ fn check_link(dir: &Path, path: &RepoPath, target: &Path, planned_link: &dyn Fn(
             _ => return Ok(false),
         }
     }
-    let Ok(p) = RepoPath::try_from(at.to_string_lossy().into_owned()) else { return Ok(false) };
-    if git_metadata(&p) || planned_link(&p) || ancestors(&p).iter().any(planned_link) {
-        return Ok(false);
-    }
-    match strata_apfs::attrs_of(dir, &p) {
-        Ok(a) => Ok(matches!(a.kind, FileKind::File)),
-        Err(e) if e.code == Code::NoSuchPath => Ok(true),
-        Err(e) if e.code == Code::NotDirectory => Ok(false),
-        Err(e) => Err(e),
-    }
+    safe(&at, false)
 }
 
 /// Clone the planned seeds into workspace `to`, under the root, never

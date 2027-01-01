@@ -69,6 +69,8 @@ pub(crate) const FETCH_TIMEOUT: Duration = Duration::from_secs(120);
 #[derive(Clone)]
 pub struct Git {
     pub(crate) inner: Arc<Inner>,
+    /// Only a short-lived diagnostic handle shares a deadline across calls.
+    pub(crate) query_deadline: Option<std::time::Instant>,
 }
 
 pub(crate) struct Inner {

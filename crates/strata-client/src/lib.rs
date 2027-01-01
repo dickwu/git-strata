@@ -660,25 +660,34 @@ pub fn parse_reply(method: &str, id: &str, reply: &str) -> Result<Value, CallErr
 /// Older daemons can return an unmasked check, either directly or as
 /// the cause of a cleanup error. Keep the surrounding outcome unchanged.
 fn mask_check(err: &mut Value) {
-    if err["code"] == "Unknown"
-        && let Some(cause) = err.get_mut("detail").and_then(|d| d.get_mut("cause"))
+    if let Some(cause) = err.get_mut("detail").and_then(|d| d.get_mut("cause"))
+        && cause.is_object()
     {
         mask_check(cause);
     }
-    if err["code"] != "CheckFailed" {
+    if err["code"] != "CheckFailed" && err["code"] != "CheckMutates" {
         return;
     }
     if let Some(command) = err["detail"]["command"].as_str() {
-        let safe = redact::diagnostic(command);
-        if let Some(message) = err["message"].as_str() {
+        let safe = redact::check_command(command);
+        if !command.is_empty()
+            && let Some(message) = err["message"].as_str()
+        {
             // Older messages can quote the full original command.
-            err["message"] = Value::String(redact::diagnostic(&message.replace(command, &safe)));
+            err["message"] = Value::String(message.replace(command, &safe));
         }
         err["detail"]["command"] = Value::String(safe);
     }
+    if let Some(Value::String(message)) = err.get_mut("message") {
+        *message = redact::diagnostic(message);
+    }
     if let Some(Value::String(output)) = err.get_mut("detail").and_then(|d| d.get_mut("output_tail"))
     {
-        *output = redact::bound_check_output(redact::diagnostic(output));
+        *output = redact::received_check_output(output);
+    }
+    if let Some(Value::String(error)) = err.get_mut("detail").and_then(|d| d.get_mut("spawn_error"))
+    {
+        *error = redact::diagnostic(error);
     }
 }
 

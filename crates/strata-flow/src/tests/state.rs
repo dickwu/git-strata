@@ -413,6 +413,7 @@ fn strict_check_detail_accepts_old_runs_and_bounds_old_daemon_output() {
     record["detail"] = json!({
         "command":"private command", "exit_code":7,
         "output_tail":format!("{}private output", "汉".repeat(6000)),
+        "spawn_error":"cannot open key: PASSWORD=spawn-canary",
         "unrelated":"discard this field"
     });
     let step: StepError = serde_json::from_value(record).unwrap();
@@ -420,6 +421,10 @@ fn strict_check_detail_accepts_old_runs_and_bounds_old_daemon_output() {
     let saved = serde_json::to_value(step).unwrap();
     let tail = saved["detail"]["output_tail"].as_str().unwrap();
     assert!(tail.len() <= 8192 && tail.ends_with("private output"));
+    assert_eq!(
+        saved["detail"]["spawn_error"],
+        "cannot open key: [redacted]"
+    );
     assert!(saved["detail"].get("unrelated").is_none());
 }
 
@@ -427,6 +432,11 @@ fn strict_check_detail_accepts_old_runs_and_bounds_old_daemon_output() {
 fn a_push_state_other_than_equal_cannot_complete_an_after_human_rerun() {
     for detail in [
         json!({"repo":"tool"}),
+        json!({"reason":"flow_step_failed","step":"push","step_error":{"code":"NoCommit"}}),
+        json!({"reason":"client_timeout","state":"Equal"}),
+        json!({"repo":"tool","base":null}),
+        json!({"base":"invalid"}),
+        json!({"command":"push"}),
         json!({"branch":"main","state":null}),
         json!({"state":"Absent"}),
         json!({"state":"Behind"}),

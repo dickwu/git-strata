@@ -84,6 +84,46 @@ fn push_warns_about_checkout_commits_even_when_the_chain_is_already_pushed() {
         check_warning(&check(&doctor, id)["evidence"]);
         assert_check(&doctor, "repo:tool/chain", "pass", "ok");
 
+        // Only the capped doctor count is simulated. The checkout, chain
+        // and five sampled IDs still come from this fixture's real Git.
+        let bin = lv.sb.join("count-cap");
+        write(
+            &bin,
+            "git",
+            br#"#!/bin/sh
+PATH="${PATH#*:}"
+case " $* " in
+  *" rev-list --count --max-count=1001 "*) echo 1001 ;;
+  *) exec git "$@" ;;
+esac
+"#,
+        );
+        fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+        let mut cmd = lv.home.cmd(&["doctor", "--repo", "tool", "--json"]);
+        cmd.env(
+            "PATH",
+            format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+        );
+        let capped = support::Run::from(cmd.output().unwrap()).ok();
+        let evidence = &check(&capped, id)["evidence"];
+        assert_eq!(evidence["count"], 1001);
+        assert_eq!(evidence["count_is_lower_bound"], true);
+        assert!(
+            evidence["message"]
+                .as_str()
+                .unwrap()
+                .contains("at least 1001")
+        );
+        assert_eq!(evidence["shas"], noop["warnings"][0]["shas"]);
+
+        // The optional checkout query can fail after the daemon answered.
+        let mut cmd = lv.home.cmd(&["push", "tool"]);
+        cmd.env("PATH", lv.sb.join("no-git"));
+        let unobserved = support::Run::from(cmd.output().unwrap()).ok();
+        assert_eq!(unobserved["status"], "noop");
+        assert_eq!(unobserved["commit"], top);
+        assert!(unobserved.get("warnings").is_none());
+
         run(&["switch", "-q", "-c", "included", &top]);
         assert!(push().ok()["warnings"].as_array().is_none_or(Vec::is_empty));
         assert!(find(&lv.run(&["doctor", "--json"]).ok(), id).is_none());

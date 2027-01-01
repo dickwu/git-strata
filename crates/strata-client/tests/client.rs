@@ -113,6 +113,33 @@ fn old_daemon_check_diagnostics_are_masked_even_inside_a_cleanup_failure() {
 }
 
 #[test]
+fn check_errors_mask_each_field_and_the_partial_line_of_a_legacy_tail() {
+    let suffix = "clipped-canary\nPASSWORD=other-canary\nuseful diagnostic\n";
+    let tail = format!("{}{suffix}", "x".repeat(8192 - suffix.len()));
+    let check = json!({
+        "code":"CheckFailed", "message":"Authorization: Bearer message-canary",
+        "detail":{"exit_code":null, "output_tail":tail, "spawn_error":"token=spawn-canary"}
+    });
+    let frame = json!({"id":"1", "ok":false, "error":{
+        "code":"Unknown", "message":"cleanup failed",
+        "detail":{"reason":"cleanup","cause":{"code":"Unknown","message":"other failure","detail":{"cause":check}}}
+    }});
+    let error = failed(strata_client::parse_reply(
+        "publish_execute",
+        "1",
+        &frame.to_string(),
+    ));
+    let saved = json!(error);
+    assert_eq!(saved["code"], "Unknown");
+    assert_eq!(
+        saved["detail"]["cause"]["detail"]["cause"]["code"],
+        "CheckFailed"
+    );
+    assert!(saved.to_string().contains("useful diagnostic"));
+    assert!(!saved.to_string().contains("canary"));
+}
+
+#[test]
 fn call_maps_errors_like_cli() {
     // ok → data; the request is one line with a decimal-string id, method, params.
     let (r, req, _) = run(

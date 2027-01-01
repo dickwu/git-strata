@@ -808,6 +808,36 @@ fn flow_diagnostics_never_echo_private_reason_values_or_clipped_credentials() {
 }
 
 #[test]
+fn short_variables_preserve_compiler_codes_and_legacy_tail_masking_precedes_clipping() {
+    let mut h = Harness::new();
+    let suffix = "prefix-canary\nPASSWORD=second-canary\nsrc/token.ts(12,3): error TS1001: invalid syntax\nprivate t 1\n";
+    let reply = json!({"ok":false, "data":null, "error":{
+        "code":"CheckFailed", "message":"failed", "detail":{
+            "command":"tsc --noEmit", "exit_code":2,
+            "output_tail":format!("{}{suffix}", "x".repeat(8192 - suffix.len())),
+        }
+    }});
+    h.script("bad", &format!("printf '%s\\n' '{reply}'; exit 1"));
+    let f = flow(
+        json!({"vars":{"mode":"t"}, "env":{"CI":"1"}}),
+        json!([scripted("bad", json!({}))]),
+    );
+    let file = h.start(&f).unwrap();
+    let d = h.notifier.sent[0].diagnostics.as_ref().unwrap();
+    let message = d.error.as_ref().unwrap().message.as_deref().unwrap();
+    assert!(message.contains("tsc --noEmit"), "{message}");
+    assert!(
+        message.contains("src/token.ts(12,3): error TS1001: invalid syntax"),
+        "{message}"
+    );
+    assert!(
+        message.contains("private [redacted] [redacted]"),
+        "{message}"
+    );
+    assert!(!json!(file.transitions).to_string().contains("canary"));
+}
+
+#[test]
 fn abort_releases_the_flow_lock_and_fails() {
     let mut h = Harness::new();
     h.script("flaky", "exit 1");

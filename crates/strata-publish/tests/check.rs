@@ -289,6 +289,71 @@ fn check_seed_source_must_stay_stable_during_the_copy_pass() {
 }
 
 #[test]
+fn check_seeds_detect_replacement_or_edit_even_with_the_original_size_and_mtime() {
+    let fx = Fx::with(&["tool"]);
+    let (st, _) = staged(&fx, &["tool"]);
+    let mut cfg = cfg_with(&fx, &["true".into()]);
+    cfg.seed_files = Some(rps(&[".DS_Store", "missing-second-seed"]));
+    for replace in [true, false] {
+        let source = fx.main("tool").join(".DS_Store");
+        fs::write(&source, b"before").unwrap();
+        let original = fs::metadata(&source).unwrap().modified().unwrap();
+        strata_apfs::seams::set_before_open(Some(Box::new(move |_, name| {
+            if name == "missing-second-seed" {
+                if replace {
+                    let other = source.with_file_name("replacement");
+                    fs::write(&other, b"edited").unwrap();
+                    fs::rename(other, &source).unwrap();
+                } else {
+                    fs::write(&source, b"edited").unwrap();
+                }
+                fs::File::open(&source)
+                    .unwrap()
+                    .set_modified(original)
+                    .unwrap();
+            }
+        })));
+        let result =
+            strata_session::seed_for_checks(&cfg, fx.git_of("tool"), &st.worktree, &st.tree);
+        strata_apfs::seams::set_before_open(None);
+        let error = result.unwrap_err();
+        assert_eq!(error.code, Code::Drift);
+        assert_eq!(reason(&error), Some("seed_changed"));
+        assert!(!st.worktree.join(".DS_Store").exists());
+    }
+}
+
+#[test]
+fn check_seed_links_can_backtrack_over_a_real_directory_but_never_a_link_or_git() {
+    let fx = Fx::with(&["tool"]);
+    let (st, _) = staged(&fx, &["tool"]);
+    let mut cfg = cfg_with(&fx, &["true".into()]);
+    let seed = |cfg: &RepoConfig| {
+        strata_session::seed_for_checks(cfg, fx.git_of("tool"), &st.worktree, &st.tree)
+    };
+    cfg.seed_files = Some(rps(&["config/.GiT/local"]));
+    assert_eq!(reason(&seed(&cfg).unwrap_err()), Some("git_metadata"));
+    cfg.seed_files = Some(rps(&[".DS_Store"]));
+    let source = fx.main("tool").join(".DS_Store");
+    symlink("src", st.worktree.join("alias")).unwrap();
+    for target in [
+        "alias/../src/index.ts",
+        ".git/../src/index.ts",
+        "src/.GiT/config",
+    ] {
+        symlink(target, &source).unwrap();
+        assert_eq!(reason(&seed(&cfg).unwrap_err()), Some("unsafe_seed_link"));
+        fs::remove_file(&source).unwrap();
+    }
+    symlink("src/../.gitignore", &source).unwrap();
+    seed(&cfg).unwrap();
+    assert_eq!(
+        fs::read(st.worktree.join(".DS_Store")).unwrap(),
+        fs::read(st.worktree.join(".gitignore")).unwrap()
+    );
+}
+
+#[test]
 fn check_seed_links_cannot_form_a_second_hop_or_reach_git_metadata() {
     let fx = Fx::with(&["tool"]);
     let main = fx.main("tool");
