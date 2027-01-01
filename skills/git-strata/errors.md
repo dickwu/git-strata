@@ -131,7 +131,8 @@ completed copies and `error.detail.backups` for saved originals before retrying.
 | `Drift` (`plan_expired`, `why: group_candidate_moved`) | A previously delivered repo changed or its commit was dropped. Review the new combination before resuming with a fresh plan. |
 | `Drift` (`group_deps_unavailable`) | Inspect `detail.why`, `needed`, `inputs_hash` and `hint`. Seal the exact inputs using the normal dependency procedure. For `confirmation_required`, hand the proposal to a human. Never reuse checks from the previous set. |
 | `Drift` (`group_tree_mismatch`, `candidate_changed`) | The export changed or contains an unsafe link. Inspect the paths and checkout filters before preparing again. |
-| `CheckFailed` | Inspect `detail.repo`, `command`, `output_tail` and, for combined preflight, `check_kind` and `group_validation.repos`. A source fix needs new checkpoints and a new plan. |
+| `CheckFailed` | I inspect `detail.repo`, `command`, `exit_code` and `output_tail` (up to 8 KiB). If there is no exit code, I check `signal` or `spawn_error`. For combined preflight I also check `check_kind` and `group_validation.repos`. A source fix needs new checkpoints and a new plan. |
+| `InvalidInput` / `unsafe_seed_link`, `TooLarge` / `seed_too_large`, `Drift` / `seed_changed` | I check the named seed in the main checkout. I need a stable file of at most 16 MiB or a safe relative link inside the checked repo. I never print its contents. |
 | `CheckMutates` | Correct the configured command. `group_input_changed` names an exported input that changed. Discard the result. |
 | `HeadMoved` (other) | Another publish or main moved first. For sync, use the fresh report and re-resolve; already-resolved unchanged bytes need an explicit `--keep`. Bound retries as in [sync.md](sync.md). |
 | `PushRefused` | Remote refused (detail has its words). Report to the human. |
@@ -254,23 +255,32 @@ on stderr. `flow run --detach` prints its envelope once the background runner
 has taken over the run, and `data` has `run_id`, `state`, `pid` and `log`.
 Never fake a terminal for a step and never edit `run.json`.
 
-In a strict flow, the required tests, review and publish gate cannot be
-skipped. For `gate: "publish"` the human runs `detail.command` once in a
-terminal. It resumes the run. For `candidate_changed`, redirect builds to
+In a strict flow I cannot skip required tests, review or publication.
+`gate: "publish"` pauses for confirmation only if the publish itself pushes
+to a repo with both `publish.push = true` and `publish.confirm = true`.
+For `detail.gate: "publish"` I give the human `detail.command` to run once
+in a terminal. It already resumes the flow. With `publish.push = false` I
+publish immediately to the local chain. Only the later `git-strata push REPO`
+needs confirmation if the repo is guarded.
+
+If a publish check parks or fails the run, I read `detail.command`,
+`detail.exit_code` and `detail.output_tail`. I can also find them in
+`flow status RUN_ID` under `runs[].steps[].error.detail`. I keep the output
+private. For `candidate_changed`, I redirect builds to
 `$STRATA_FLOW_OUTPUT_DIR` and resume from the first test. For `plan_invalid`
-or an uncertain result, inspect `git-strata publish status PLAN_ID` before
-any retry. A changed plan needs fresh tests and review. A mismatch in saved
-run evidence is `Corrupt` / `flow_state`. Preserve the files and tell the owner.
+or an uncertain result, I inspect `git-strata publish status PLAN_ID` before
+any retry. A changed plan needs fresh tests and review. For `Corrupt` /
+`flow_state`, I preserve the evidence and tell the owner.
 
 | `error.code` / `detail.reason` | What an agent should do |
 | --- | --- |
-| `NotTty` / `flow_waiting_human` | Give the human `detail.command` (it may need Touch ID or a TTY). After they ran it, run `detail.resume`. |
+| `NotTty` / `flow_waiting_human` | I give the human `detail.command` when confirmation is required. If it already resumes the strict flow, I check status. Otherwise I use `detail.resume` after the human finishes. |
 | `NotTty` / `flow_waiting_human`, `detail.cause` `deps_pending` | A `gate: "deps"` step found dependency proposals pending approval. Give the human every entry of `detail.commands` (`git-strata deps approve ID`, Touch ID or a TTY); never run them yourself. Then run `detail.resume`: the gate checks the proposals again and waits again, without a new event, while any is still pending. |
 | `NotTty` / `flow_waiting_human`, `detail.cause` `review_blocked` | The reviewer answered `blocked`. Read `findings.md` and `verdict.json` of the round (`git-strata handoff path --run RUN_ID --review ROUND:SCOPE --file findings`; the round is in `flow status`). Tell the human; after they resolved it, `detail.resume` reviews the same round again. Never write the verdict yourself to get past it. |
 | `Busy` / `flow_parked` | Read `detail.cause` (`interrupted`, `lock_unavailable`, `lock_lost`, `cutoff_passed`, `cutoff_while_queued`, `wait_until_timeout`, …). Resume with `detail.fix` once the cause is gone; never in a loop. |
 | `Busy` / `flow_parked`, `detail.cause` `lock_unavailable` | The daemon did not grant the flow's lock: another run holds it (`flow_lock_held`), it is reserved for a queued run (`flow_lock_queued`, `flow_lock_settling`), or 64 runs already wait (`flow_lock_queue_full`). `flow status` shows who, in `data.locks` and `data.queues`. Resume once it is free, or start with `flow run --queue` next time: that waits its turn instead of parking. |
 | `Busy` / `flow_parked`, `detail.cause` `review_rounds_exhausted` | The last review round still asked for changes. Read that round's `findings.md`, report to the human, and let them choose: fix in the session and `detail.fix` (the last round is reviewed again), `flow resume RUN_ID --skip STEP`, or `--abort`. |
-| `CheckFailed` or the step's code / `flow_step_failed` | Read `detail.log`, `detail.step_error` and `detail.step_reason`. Fix the cause, then `flow resume RUN_ID --rerun STEP` or `--skip STEP` as the human decides. `step_reason` `verdict_missing`: the reviewer left no valid `verdict.json` for its round; `deps_unavailable`: the proposals could not be read; `review_rounds_exhausted`: `on_exhausted: "abort"` ended the run. |
+| `CheckFailed` or the step's code / `flow_step_failed` | I read `detail.log`, `detail.step_error` and `detail.step_reason`. A failed run is terminal. I fix the cause before starting a new run. For `verdict_missing` I check the round's `verdict.json`. For `deps_unavailable` I check access to proposals. For `review_rounds_exhausted` I check the review findings and `on_exhausted` policy. |
 | `CheckFailed`, `Corrupt` or `Unknown` / `flow_failed` | The run ended for `detail.cause` (`aborted`, `corrupt_state`, `engine_error`). For `Corrupt` / `Unknown` stop and tell the human. |
 | `InvalidInput` / `flow_invalid` | Fix the flow file, `--var` or `--skip` named by `detail.rule`, `detail.step` and `detail.field`; check with `--dry-run`. |
 | `InvalidInput` / `flow_queue_needs_lock`, `flow_lock_settle_secs`, `flow_wait_pid` | Nothing was started. `--queue` and `--settle-secs` need a flow with a `lock` of its own, `--settle-secs` takes 0 to 600, and `--wait-pid` takes the PID of a process. |

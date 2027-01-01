@@ -103,7 +103,8 @@ pub use sys::random_plan_id;
 /// The fetch window the daemon gives `new` and `add` (D53).
 pub const NEW_FETCH_WINDOW: Duration = Duration::from_secs(30);
 pub use seed::{
-    SEED_MARK, SEED_STAGING_PREFIX, SeedRecord, SeedRefresh, SeedSource, seed_files, seed_plan,
+    SEED_MARK, SEED_STAGING_PREFIX, SeedRecord, SeedRefresh, SeedSource, seed_files,
+    seed_for_checks, seed_plan,
 };
 
 pub type Result<T> = std::result::Result<T, StrataError>;

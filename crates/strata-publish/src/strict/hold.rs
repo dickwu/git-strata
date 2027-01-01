@@ -218,8 +218,13 @@ impl Run<'_> {
     }
 
     fn rules(&self, ctx: &Ctx, pinned: &PlanRepo) -> Result<()> {
-        let now = prepare::rules(ctx, pinned.validation.is_some())?;
+        let mut now = prepare::rules(ctx, pinned.validation.is_some())?;
         let planned = &pinned.rules;
+        // Older plans still execute without seeding. A new plan pins the
+        // policy, including the distinction between defaults and opt-out.
+        if !planned.contains_key("seed_files") {
+            now.remove("seed_files");
+        }
         let keys: BTreeSet<&String> = planned.keys().chain(now.keys()).collect();
         let changed = keys.into_iter().filter(|k| planned.get(*k) != now.get(*k));
         let changed: Vec<&str> = changed.map(String::as_str).collect();

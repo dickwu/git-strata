@@ -1155,6 +1155,9 @@ pub(crate) fn push_replaying(
                     })?;
                 }
                 clone_deps_for_checks(core, git, rc, repo, wt)?;
+                if !rc.checks.is_empty() {
+                    strata_session::seed_for_checks(rc, git, wt, &git.tree_of(&tip)?)?;
+                }
                 let ran = strata_publish::check(rc, wt)?;
                 let copies = range_oldest_first(git, o, new)?;
                 if copies.len() != old.len() {

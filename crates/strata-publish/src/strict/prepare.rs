@@ -177,6 +177,11 @@ pub(super) fn rules(ctx: &Ctx, combined: bool) -> Result<BTreeMap<String, Value>
         ("install_inputs", json!(c.install_inputs)),
         ("deps_dirs", json!(c.deps_dirs)),
     ];
+    if !c.checks.is_empty() || (combined && !c.group_checks.is_empty()) {
+        // null selects the default candidates, [] explicitly disables them.
+        // Absence denotes a plan prepared before checks received seeds.
+        rules.push(("seed_files", json!(c.seed_files)));
+    }
     if !c.file_groups.is_empty() {
         rules.push(("file_groups", json!(c.file_groups)));
     }

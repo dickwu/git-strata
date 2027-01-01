@@ -524,6 +524,24 @@ fn outcome(layout: &Layout, file: &RunFile, before: u64) -> Envelope {
         .last()
         .and_then(|t| t.reason)
         .map(|r| r.as_str());
+    let record = file.steps.iter().find(|r| r.index == file.cursor.step);
+    let mut step_error = record.and_then(|r| r.error.clone());
+    // Keep the machine-readable flow reason and expose the same fields as
+    // a direct CheckFailed, once. Never attribute an older attempt's output
+    // to a subsequent stop for a lock, a cutoff or cancellation.
+    let check = step_error.as_mut().and_then(|e| e.detail.take());
+    let with_check = |mut detail: Value| {
+        if cause == Some("step_failed")
+            && let Some(check) = check
+        {
+            detail["step_error"] = json!(step_error);
+            detail["step_reason"] = json!(record.and_then(|r| r.reason.as_ref()));
+            if let Value::Object(fields) = json!(check) {
+                detail.as_object_mut().unwrap().extend(fields);
+            }
+        }
+        detail
+    };
     match file.state {
         RunState::Completed => Envelope::ok(data),
         RunState::WaitingHuman => {
@@ -560,23 +578,21 @@ fn outcome(layout: &Layout, file: &RunFile, before: u64) -> Envelope {
                 Code::Busy,
                 "the flow is parked; resume it explicitly once the cause is gone",
             )
-            .with_detail(json!({
+            .with_detail(with_check(json!({
                 "reason": "flow_parked",
                 "run_id": run_id,
                 "cause": cause,
                 "step": file.cursor.name,
                 "fix": resume,
                 "retry_safe": false,
-            }));
+            })));
             Envelope::err_with(error, data)
         }
         RunState::Failed => {
-            let record = file.steps.iter().find(|r| r.index == file.cursor.step);
             let log = layout
                 .step(file.cursor.step, &file.cursor.name)
                 .ok()
                 .map(|p| p.log());
-            let step_error = record.and_then(|r| r.error.clone());
             let (code, reason, message) = match cause {
                 Some("step_failed") | None => (
                     step_error
@@ -598,7 +614,7 @@ fn outcome(layout: &Layout, file: &RunFile, before: u64) -> Envelope {
                 ),
                 Some(_) => (Code::CheckFailed, "flow_failed", "the flow run failed"),
             };
-            let error = StrataError::new(code, message).with_detail(json!({
+            let error = StrataError::new(code, message).with_detail(with_check(json!({
                 "reason": reason,
                 "run_id": run_id,
                 "step": file.cursor.name,
@@ -607,7 +623,7 @@ fn outcome(layout: &Layout, file: &RunFile, before: u64) -> Envelope {
                 "cause": cause,
                 "step_error": step_error,
                 "step_reason": record.and_then(|r| r.reason.clone()),
-            }));
+            })));
             Envelope::err_with(error, data)
         }
         RunState::Canceled => {
@@ -1243,6 +1259,13 @@ struct CliHost<'a> {
 
 impl Host for CliHost<'_> {
     fn prepare_plan(&mut self, session: &SessionId, request: &StrictPublish) -> Result<Plan> {
+        let messages = strata_publish::message::Messages {
+            message: request.message.clone(),
+            message_for: request.message_for.clone(),
+        };
+        for message in messages.message.iter().chain(messages.message_for.values()) {
+            strata_publish::message::validate(message)?;
+        }
         let batch = request
             .paths
             .iter()
@@ -1251,9 +1274,9 @@ impl Host for CliHost<'_> {
         let data = publish_plan::capture(
             self.ctx,
             &batch,
-            &Default::default(),
+            messages,
             false,
-            Some(self.run_id),
+            Some((self.run_id, &self.config)),
         )?;
         candidate::plan(&data, session, request)
     }

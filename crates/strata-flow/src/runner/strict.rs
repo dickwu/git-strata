@@ -21,7 +21,7 @@ use crate::exec::Outcome;
 use crate::run::{
     ActionRequired, Cursor, Evidence, LockScope, Phase, RunFile, Wait, corrupt, timestamp,
 };
-use crate::{Flow, Gate, Reason, Result, RunState, Step};
+use crate::{Flow, Gate, Reason, Result, RunState, Step, StrictPublish, render_raw};
 
 /// The host checks the source session and selectors against the daemon's
 /// reply. It must refuse invalid, running or uncertain plans.
@@ -260,15 +260,45 @@ impl Runner<'_, '_> {
         candidate_root(&self.context.layout, version)
     }
 
+    /// There is no candidate yet. Use the source context, as for a pre-wait.
+    /// Only the copy sent to prepare is rendered. Resume uses the pinned plan.
+    fn publish_request(&mut self) -> Result<StrictPublish> {
+        let mut strict = self.flow.strict_publish.clone().unwrap();
+        if strict.message.is_none() && strict.message_for.is_empty() {
+            return Ok(strict);
+        }
+        let templates = strict.message.iter().chain(strict.message_for.values());
+        let mut vars = self.source_vars(templates)?;
+        if let Some(message) = &mut strict.message {
+            *message = render_raw(message, &vars)?;
+        }
+        for (repo, message) in &mut strict.message_for {
+            vars.insert("repo".into(), repo.to_string());
+            if super::names_root(message, "repo_dir") || super::names_root(message, "repo_main") {
+                let paths = self.engine.host.repo_paths(repo)?;
+                vars.insert(
+                    "repo_dir".into(),
+                    paths.workspace.to_string_lossy().into_owned(),
+                );
+                vars.insert(
+                    "repo_main".into(),
+                    paths.main.to_string_lossy().into_owned(),
+                );
+            }
+            *message = render_raw(message, &vars)?;
+        }
+        Ok(strict)
+    }
+
     fn capture_plan(&mut self) -> Result<Evidence> {
-        let strict = self.flow.strict_publish.as_ref().unwrap();
+        let strict = self.publish_request()?;
         let session = self
             .store
             .file()
             .session
             .as_ref()
             .ok_or_else(|| corrupt("missing session"))?;
-        let plan = self.engine.host.prepare_plan(session, strict)?;
+        let plan = self.engine.host.prepare_plan(session, &strict)?;
         if plan.state != PlanState::Ready || !plan.repos.keys().eq(strict.paths.keys()) {
             return Err(drift());
         }
@@ -612,19 +642,28 @@ impl Runner<'_, '_> {
             )?;
             return Ok(Attempted::Settled);
         }
-        let reported = StepError::of_error(&error);
+        let mut reported = StepError::of_error(&error);
+        if error.code == Code::CheckFailed
+            && let Some(detail) = error.detail
+        {
+            reported.detail = serde_json::from_value(detail).ok();
+        }
+        let exit = reported.detail.as_ref().and_then(|d| d.exit_code);
         if let Ok((_, log)) = self.step_files(index, step, attempt) {
             log.separator(&format!(
                 "{} attempt {attempt} {reason} ({})",
                 step.name,
                 reported.reason.as_deref().unwrap_or(&reported.code)
             ));
+            if let Some(check) = &reported.detail {
+                log.append(format!("{}\n", json!(check)).as_bytes());
+            }
         }
         let failure = StepFailure {
             reason,
             error: Some(reported),
         };
-        self.record_failure(index, attempt, &failure, None)?;
+        self.record_failure(index, attempt, &failure, exit)?;
         Ok(Attempted::Failed(failure))
     }
 

@@ -1290,6 +1290,12 @@ terminal: steps get stdin `/dev/null`, so a gated command (`publish`, `push`,
   `publish.strict_plan` before creating the run or taking a checkpoint.
   `CliHost` shares the ordinary plan preparation, read and delivery code.
   The local export uses both tree IDs and the full diff from the stored plan.
+  I send rendered `strict_publish.message` and per-repo
+  `strict_publish.message_for` values through the existing `publish_prepare`
+  fields. For any repo without a message I look up its newest manual
+  subject through the before-publish checkpoint in the read-only store.
+  I keep the same text on a transport retry and let the plan supply it
+  on resume.
   Reviewers must pass `--evidence {{ review.evidence }}` with `--status`
   or give a complete [v2 draft](handoff.md#versioned-reviews).
   The publish gate runs in the host. For a guarded push the human command
@@ -1374,6 +1380,11 @@ terminal: steps get stdin `/dev/null`, so a gated command (`publish`, `push`,
   rest → `CheckFailed`). `canceled` is `Busy` / `flow_canceled`
   (`retry_safe: false`). SIGINT or SIGTERM parks the run (`interrupted`) and
   the command exits 130 or 143 after printing the envelope.
+  For a strict publish check that parks or fails the run, I retain the
+  flow's `reason` and add `command`, `exit_code` and `output_tail` to
+  `error.detail`. I also report the failed step's `step_error` and
+  `step_reason` on a park. I can read the check diagnostics later in
+  `flow status` at `runs[].steps[].error.detail`.
 - **`flow resume RUN_ID [--rerun STEP | --skip STEP | --abort]`**, and
   `flow run NAME --resume RUN_ID [--skip STEP]` (NAME must match:
   `InvalidInput` / `flow_mismatch`). Refusals leave the run as it is and

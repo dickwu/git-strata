@@ -740,7 +740,13 @@ fn locked(
     }
     let plan = stage::plan(ctx, group, &base)?;
     // Steps 4–5.
-    let staged = stage::build(ctx, group, &base, &plan, prep, select)?;
+    let seed_checks = !ctx.cfg.checks.is_empty()
+        && strict.is_none_or(|run| {
+            run.plan
+                .repo(ctx.repo)
+                .is_some_and(|r| r.rules.contains_key("seed_files"))
+        });
+    let staged = stage::build(ctx, group, &base, &plan, prep, select, seed_checks)?;
     if let Some(run) = strict {
         run.hold_candidate(ctx, &staged)?;
     }

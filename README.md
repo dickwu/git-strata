@@ -1285,6 +1285,13 @@ that a repo needs to run. `new` clones each one present in the main checkout
 into every workspace of the session (tracked or not). Today that is
 billing-api `.env` and front `.env.local`.
 
+- **Publish checks.** I list generated files such as `next-env.d.ts` in
+  `seed_files` and keep them in the main checkout. After staging I copy
+  eligible seeds into the private check directory, using the candidate's
+  tracked files and ignore rules. I cap each check seed at 16 MiB and
+  reject escaping links. A missing source is skipped. I use only trusted
+  checks because they can read local settings. I can disable all seeds
+  with `seed_files = []`.
 - **Kept current.** Every 2 s (`SEED_REFRESH_EVERY`) the daemon re-clones a
   seed copy whose main-checkout source changed, as long as the copy is still
   exactly what strata wrote (size + mtime, recorded in the store at `new` and
@@ -1563,10 +1570,20 @@ Send build outputs to `$STRATA_FLOW_OUTPUT_DIR`. The reviewer passes
 `--evidence {{ review.evidence }}` to `handoff verdict`. A fix runs in the
 source session and starts a new plan with all tests due again.
 
-The final `gate: "publish"` rechecks the evidence and delivers the same plan.
-If confirmation is required, run `git-strata flow resume RUN_ID` in a
-terminal. The usual confirmation applies. A required test, review or publish
-gate cannot be skipped. The daemon needs `publish.strict_plan`.
+I can set `strict_publish.message` to `"fix: {{ change }}"` and pass
+`--var change="restore the generated types"`. I can override that text
+with `strict_publish.message_for`, keyed by selected repo. Without either
+I use the newest usable manual checkpoint subject for that session and
+repo, then `strata publish ID (REPO)` if none exists. I pin the rendered
+message when preparing the plan.
+
+At `gate: "publish"` I recheck the evidence and deliver the same plan.
+I pause for confirmation only when publication pushes to a repo with
+`publish.push = true` and `publish.confirm = true`. The human resumes with
+`git-strata flow resume RUN_ID` in a terminal. With `publish.push = false`
+I publish immediately to the local chain. Only a later `git-strata push REPO`
+can need confirmation. I cannot skip required tests, review or publication.
+I need a daemon with `publish.strict_plan`.
 
 `flow run NAME --detach` runs the flow in the background. `git-strata flow
 status RUN_ID` shows how far it is, and `git-strata flow cancel RUN_ID` ends

@@ -1391,10 +1391,16 @@ fn headless_push_replays_a_diverged_chain_then_pushes() {
     let mut fx = request_fx();
     {
         let rc = fx.config.repos.get_mut(&repo_name("tool")).unwrap();
-        rc.checks = vec!["test -f o.txt".into(), "test -d node_modules".into()];
+        rc.seed_files = Some(rps(&[".DS_Store"]));
+        rc.checks = vec![
+            "test -f o.txt".into(),
+            "test -d node_modules".into(),
+            "grep -qx local .DS_Store".into(),
+        ];
     }
     fx.write_config();
     let ch = Chain::new(&fx);
+    fs::write(ch.main.join(".DS_Store"), "local\n").unwrap();
     let core = fx.prepare().unwrap();
     let d = Daemon::start(&core).unwrap();
     let sock = fx.socket();
@@ -1433,14 +1439,16 @@ fn headless_push_replays_a_diverged_chain_then_pushes() {
         assert_eq!(r["replayed"]["from"], json!(ch.c), "{r:#}");
         assert_eq!(r["replayed"]["onto"], json!(o), "{r:#}");
         assert_eq!(r["replayed"]["commits"], json!(1), "{r:#}");
-        assert_eq!(r["replayed"]["checks_ran"], json!(2), "{r:#}");
+        assert_eq!(r["replayed"]["checks_ran"], json!(3), "{r:#}");
         let files = fx.sb.git(&ch.main, &["ls-tree", "--name-only", &new]);
         for f in ["a.txt", "c.txt", "o.txt"] {
             assert!(files.lines().any(|l| l == f), "{f} in {files}");
         }
         assert!(
-            !files.lines().any(|l| l == "node_modules"),
-            "deps never enter the tree: {files}"
+            !files
+                .lines()
+                .any(|l| matches!(l, "node_modules" | ".DS_Store")),
+            "deps and seeds never enter the tree: {files}"
         );
         let k = calls(&core);
         assert_eq!(

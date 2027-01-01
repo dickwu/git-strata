@@ -21,11 +21,12 @@ as checkpoints, committed by `publish`, and sent to the remote only by
 `git-strata push` or a publish whose repo is configured to push. macOS only.
 `git strata ...` and `git-strata ...` are the same binary.
 
-A session is not a git branch. Do not `git commit` or switch branches in a
-workspace. Record edits as checkpoints (`git-strata checkpoint`); each
-`git-strata publish` creates one commit per participating repo on its
-`publish.branch`. A session can publish repeatedly, and one publish can include
-several sessions. Do not check out another branch in the workspace.
+**I never commit in the main checkout.** I also never run `git commit` or
+switch branches in a session workspace. I use `git-strata checkpoint` to
+record edits and `git-strata publish` to create one commit per participating
+repo. I can publish a session repeatedly or combine several sessions.
+`git-strata push REPO` pushes only the publish chain. A commit I make
+directly on the main checkout's branch would stay outside that chain.
 
 This file is the short path. Read the linked files when you hit their topic:
 

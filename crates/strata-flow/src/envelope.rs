@@ -114,6 +114,44 @@ fn label(text: &str) -> bool {
 pub struct StepError {
     pub code: String,
     pub reason: Option<String>,
+    /// Local diagnostics from a strict publish check, never a child's envelope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<CheckFailure>,
+}
+
+/// Only these fields from the host's CheckFailed can enter the run record.
+/// The command and output may contain private values. Keep both out of Debug
+/// and transition summaries (including notifications).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckFailure {
+    pub command: String,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default, deserialize_with = "check_tail")]
+    pub output_tail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawn_error: Option<String>,
+}
+
+// Older daemons capped bytes before lossy UTF-8 decoding. Enforce the
+// 8 KiB limit again on the text that enters the local run record.
+fn check_tail<'de, D: serde::Deserializer<'de>>(input: D) -> Result<String, D::Error> {
+    let mut text = String::deserialize(input)?;
+    let start = text.ceil_char_boundary(text.len().saturating_sub(8 * 1024));
+    text.drain(..start);
+    Ok(text)
+}
+
+impl fmt::Debug for CheckFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CheckFailure")
+            .field("exit_code", &self.exit_code)
+            .finish_non_exhaustive()
+    }
 }
 
 impl StepError {
@@ -121,6 +159,7 @@ impl StepError {
         Self {
             code: error.code.map_or("unrecognized", Code::as_str).to_owned(),
             reason: error.reason.clone(),
+            detail: None,
         }
     }
 
@@ -136,6 +175,7 @@ impl StepError {
                 .and_then(Value::as_str)
                 .filter(|r| snake_word(r))
                 .map(str::to_owned),
+            detail: None,
         }
     }
 }

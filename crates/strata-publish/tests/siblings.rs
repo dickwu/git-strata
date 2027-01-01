@@ -469,6 +469,30 @@ fn validate(fx: &Fx, plan: &mut strata_types::PublishPlan) -> strata_publish::Re
 }
 
 #[test]
+fn group_validation_and_final_checks_use_private_seeds() {
+    let mut fx = Fx::with(&["web"]);
+    fx.cfg_mut("web").seed_files = Some(rps(&[".DS_Store"]));
+    fx.cfg_mut("web").checks = vec!["grep -qx local .DS_Store".into()];
+    fx.cfg_mut("web").group_checks = vec!["rm .DS_Store".into()];
+    fs::write(fx.main("web").join(".DS_Store"), "local\n").unwrap();
+    let (_, g) = world::edited(&fx, "web", "src/index.ts", b"changed\n");
+    let mut changed = candidates(&fx, &g).unwrap();
+    let e = validate(&fx, &mut changed).unwrap_err();
+    assert_eq!(e.code, Code::CheckMutates);
+    assert_eq!(reason(&e), "group_input_changed");
+    assert_eq!(fs::read(fx.main("web").join(".DS_Store")).unwrap(), b"local\n");
+
+    fx.cfg_mut("web").group_checks = vec!["test -f .DS_Store".into()];
+    let mut plan = candidates(&fx, &g).unwrap();
+    validate(&fx, &mut plan).unwrap();
+    let checked = plan.repos[0].validation.as_ref().unwrap();
+    assert_eq!((checked.checks_ran, checked.group_checks_ran), (1, 1));
+    let done = world::publish(&fx, "web", &plan, &[]).unwrap();
+    assert_eq!(done.checks_ran, 1);
+    assert_eq!(world::commit_tree(&fx, "web", done.commit.as_str()), plan.repos[0].tree.as_str());
+}
+
+#[test]
 fn validate_group_sees_both_merged_candidates_and_no_unselected_debug_file() {
     let mut fx = Fx::with(&["shared", "web"]);
     let state = fx.sb.state.display().to_string();

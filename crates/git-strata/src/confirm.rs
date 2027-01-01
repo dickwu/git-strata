@@ -12,7 +12,8 @@ use strata_publish::message::Messages;
 use strata_publish::strict::{DROPPED, INTERRUPTED};
 use strata_store::Store;
 use strata_types::{
-    CheckpointId, Code, Config, ProposalId, RepoName, RepoPath, SessionId, StrataError,
+    CheckpointId, Code, Config, ProposalId, ReleaseGroup, RepoName, RepoPath, SessionId,
+    StrataError,
 };
 
 use crate::args::AcceptOrigin;
@@ -990,7 +991,7 @@ pub(crate) fn parse_messages(message: &[String], message_for: &[String]) -> Resu
 
 /// A before-publish checkpoint of every workspace in `batch`, as the release
 /// group the daemon takes.
-pub(crate) fn checkpoint_batch(ctx: &Ctx, batch: &Batch) -> Result<Value> {
+pub(crate) fn checkpoint_batch(ctx: &Ctx, batch: &Batch) -> Result<ReleaseGroup> {
     let mut batches = Vec::new();
     for ((session, repo), paths) in batch {
         let reply = ctx.call(
@@ -1005,11 +1006,14 @@ pub(crate) fn checkpoint_batch(ctx: &Ctx, batch: &Batch) -> Result<Value> {
             )
         })?;
         let checkpoint = CheckpointId::try_from(id)?;
-        batches.push(
-            json!({ "session": session, "repo": repo, "checkpoint": checkpoint, "paths": paths }),
-        );
+        batches.push(strata_types::Batch {
+            session: session.clone(),
+            repo: repo.clone(),
+            checkpoint,
+            paths: paths.clone(),
+        });
     }
-    Ok(json!({ "id": 0, "batches": batches }))
+    Ok(ReleaseGroup { id: 0, batches })
 }
 
 pub fn publish(
@@ -1133,9 +1137,7 @@ pub fn publish(
     };
     // Before-publish checkpoints, then the plan, the gate, the publish.
     let group = checkpoint_batch(ctx, &batch).map_err(plan_error)?;
-    messages.validate(
-        &serde_json::from_value(group.clone()).map_err(|e| invalid("message", e.to_string()))?,
-    )?;
+    messages.validate(&group)?;
     let mut plan_params = json!({ "group": group });
     add_messages(&mut plan_params);
     let preview = ctx

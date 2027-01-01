@@ -1950,6 +1950,163 @@ if test -f "$HOME/edit-diff"; then echo changed >> "$5"; fi
 }
 
 #[test]
+fn strict_publish_check_reports_the_local_diagnostic_on_park_and_abort() {
+    for (policy, code, reason) in [
+        ("park", "Busy", "flow_parked"),
+        ("abort", "CheckFailed", "flow_step_failed"),
+    ] {
+        let live = support::live::Live::new(
+            &["tool"],
+            &[("a.txt", b"base\n"), (".gitignore", b"next-env.d.ts\n")],
+        );
+        let home = &live.home;
+        strict_release(home);
+        let flow_path = home.config_dir().join("flows/strict.json");
+        let mut doc: Value = serde_json::from_slice(&fs::read(&flow_path).unwrap()).unwrap();
+        doc["defaults"]["error_policy"] = json!(policy);
+        write_flow(home, "strict", doc);
+        let command = format!("sh {}/typecheck.sh --noEmit", home.canon().display());
+        script(
+            home,
+            "typecheck",
+            r#"set -eu
+test "$(cat next-env.d.ts)" = generated
+echo first-line >&2
+printf '%010000d' 1
+echo final-diagnostic >&2
+exit 23"#,
+        );
+        let config = home.config_dir().join("config.toml");
+        let text = fs::read_to_string(&config).unwrap().replace(
+            "[repo.tool]\n",
+            &format!("[repo.tool]\nseed_files = [\"next-env.d.ts\"]\nchecks = [{command:?}]\n"),
+        );
+        fs::write(config, text).unwrap();
+        support::live::write(&live.main("tool"), "next-env.d.ts", b"generated\n");
+        live.serve(|_| {
+            let session = live.new_session("check-diagnostic", "tool");
+            support::live::write(&live.ws(&session, "tool"), "a.txt", b"edited\n");
+            let run = live.run(&["flow", "run", "strict", "--session", session.as_str()]);
+            let result = refused(&run, code, reason);
+            let detail = &result["error"]["detail"];
+            assert_eq!(detail["step"], "publish");
+            assert_eq!(detail["step_reason"], "publish_failed");
+            assert_eq!(detail["step_error"]["code"], "CheckFailed");
+            assert_eq!(detail["command"], command);
+            assert_eq!(detail["exit_code"], 23);
+            let tail = detail["output_tail"].as_str().unwrap();
+            assert!(tail.len() <= strata_publish::CHECK_OUTPUT_TAIL);
+            assert!(tail.ends_with("final-diagnostic\n") && !tail.contains("first-line"));
+            let id = result["data"]["run_id"].as_str().unwrap();
+            let status = live.run(&["flow", "status", id]).ok();
+            let step = &status["runs"][0]["steps"][2];
+            assert_eq!(step["exit"], 23);
+            assert_eq!(step["error"]["detail"]["command"], command);
+            assert_eq!(step["error"]["detail"]["output_tail"], tail);
+            let dir = Path::new(result["data"]["handoff_dir"].as_str().unwrap());
+            let file: Value =
+                serde_json::from_slice(&fs::read(dir.join("flow/run.json")).unwrap()).unwrap();
+            let summary = file["transitions"].as_array().unwrap().last().unwrap()["summary"]
+                .as_str()
+                .unwrap();
+            assert!(!summary.contains("final-diagnostic") && !summary.contains("typecheck.sh"));
+        });
+    }
+}
+
+#[test]
+fn strict_publish_uses_rendered_overrides_then_the_latest_manual_subject_per_repo() {
+    for explicit in [true, false] {
+        let live = support::live::Live::new(&["tool", "lib"], &[("a.txt", b"base\n")]);
+        strict_release(&live.home);
+        let path = live.home.config_dir().join("flows/strict.json");
+        let mut doc: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        doc["strict_publish"]["paths"]["lib"] = json!(["a.txt"]);
+        if explicit {
+            // Confirmation applies to the later push only. This flow should
+            // reach the local chain without any interactive resume.
+            let config = live.home.config_dir().join("config.toml");
+            let text = fs::read_to_string(&config)
+                .unwrap()
+                .replace("confirm = false", "confirm = true");
+            fs::write(config, text).unwrap();
+            doc["vars"] = json!({"change":"overridden"});
+            doc["strict_publish"]["message"] = json!("fix: {{ change }}\n\nFor {{ ticket }}");
+            doc["strict_publish"]["message_for"] = json!({"lib":"fix({{ repo }}): {{ change }}"});
+        }
+        write_flow(&live.home, "strict", doc);
+        live.serve(|_| {
+            let session = live.new_session("message-test", "tool,lib");
+            let tool = live.ws(&session, "tool");
+            support::live::write(&tool, "a.txt", b"first\n");
+            live.run_in(
+                &tool,
+                &["checkpoint", "-m", "first subject", "--path", "a.txt"],
+            )
+            .ok();
+            support::live::write(&tool, "a.txt", b"second\n");
+            live.run_in(
+                &tool,
+                &[
+                    "checkpoint",
+                    "-m",
+                    "latest subject\n\nprivate notes",
+                    "--path",
+                    "a.txt",
+                ],
+            )
+            .ok();
+            if !explicit {
+                // Consume the ordinary publish message window. The strict
+                // fallback still needs the subject for this session and repo.
+                support::live::write(&tool, "other.txt", b"separate change\n");
+                live.run(&["publish", "--from", &format!("{session}:tool:other.txt")])
+                    .ok();
+            }
+            support::live::write(&live.ws(&session, "lib"), "a.txt", b"second\n");
+            let result = live.run(&[
+                "flow",
+                "run",
+                "strict",
+                "--session",
+                session.as_str(),
+                "--var",
+                "change=don't expand {{ ticket }}",
+            ]);
+            let data = result.ok();
+            let id = data["plan_id"].as_str().unwrap();
+            let plan = live.run(&["publish", "status", id]).ok();
+            assert_eq!(plan["repos"].as_array().unwrap().len(), 2);
+            for row in plan["repos"].as_array().unwrap() {
+                let repo = row["repo"].as_str().unwrap();
+                let commit = row["execution"]["commit"].as_str().unwrap();
+                let text = support::git(
+                    &live.main(repo),
+                    live.home.path(),
+                    &["log", "-1", "--format=%B", commit],
+                );
+                let want = match (explicit, repo) {
+                    (true, "lib") => "fix(lib): don't expand {{ ticket }}",
+                    (true, "tool") => "fix: don't expand {{ ticket }}\n\nFor message-test",
+                    (false, "tool") => "latest subject",
+                    (false, "lib") => {
+                        assert!(row["message"]["text"].is_null());
+                        assert!(
+                            text.starts_with("strata publish ") && text.contains(" (lib)\n"),
+                            "{text}"
+                        );
+                        continue;
+                    }
+                    _ => panic!("unexpected repo {repo}"),
+                };
+                assert_eq!(row["message"]["text"], want);
+                assert!(text.starts_with(&format!("{want}\n\nsessions: ")), "{text}");
+            }
+        });
+    }
+}
+
+#[test]
 fn detached_strict_flow_reaches_the_background_worker_but_ordinary_runs_do_not() {
     let live = support::live::Live::new(&["tool"], &[("a.txt", b"base\n")]);
     strict_release(&live.home);

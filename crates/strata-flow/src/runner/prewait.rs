@@ -318,19 +318,28 @@ impl Runner<'_, '_> {
         Ok(false)
     }
 
-    /// The probe: the rendered shell command in the run directory, with the
-    /// flow's `env` and the runner's own variables, inheriting the runner's
-    /// environment. It gets the default step timeout, but no more than what
-    /// is `left` of the wait.
-    fn probe_spec(&mut self, wait: &crate::WaitUntil, left: Option<Duration>) -> Result<Spec> {
-        // A strict flow has no plan until this wait succeeds.
+    /// Variables available before the first test, shared with strict
+    /// publish message templates. Read origin only on demand.
+    pub(super) fn source_vars<'a>(
+        &mut self,
+        mut templates: impl Iterator<Item = &'a String>,
+    ) -> Result<std::collections::BTreeMap<String, String>> {
         let mut vars = self.command_vars(1, &self.flow.steps[0], true)?;
-        let mut templates = std::iter::once(&wait.command).chain(self.flow.env.values());
         if !vars.contains_key("origin_head")
             && templates.any(|t| super::names_root(t, "origin_head"))
         {
             vars.insert("origin_head".into(), self.engine.host.origin_head()?);
         }
+        Ok(vars)
+    }
+
+    /// The probe: the rendered shell command in the run directory, with the
+    /// flow's `env` and the runner's own variables, inheriting the runner's
+    /// environment. It gets the default step timeout, but no more than what
+    /// is `left` of the wait.
+    fn probe_spec(&mut self, wait: &crate::WaitUntil, left: Option<Duration>) -> Result<Spec> {
+        let templates = std::iter::once(&wait.command).chain(self.flow.env.values());
+        let vars = self.source_vars(templates)?;
         let script = render_shell(&wait.command, &vars)?;
         let host = &*self.engine.host;
         let lookup = |name: &str| host.env_var(name);

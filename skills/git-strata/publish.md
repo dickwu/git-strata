@@ -2,6 +2,11 @@
 
 ## Publish
 
+**I never commit in the main checkout.** I edit and checkpoint in the
+session, then use `git-strata publish` to put the selected changes on the
+publish chain. `git-strata push REPO` pushes only that chain. It cannot
+send a commit made directly on the main checkout's branch.
+
 A publish makes one commit per participating repo on its configured
 `publish.branch`, possibly combining multiple sessions. Workspaces stay in the
 checkpoint → publish workflow. Run publishing commands from outside using
@@ -34,6 +39,11 @@ even when their commit ids differ.
   then `Unknown` `push_unknown`), the rebase is unbounded: a minute or two of
   silence after the remote branch moved is normal. Wait; do not interrupt or
   rerun.
+- For a generated file such as `next-env.d.ts`, I check the repo's
+  `seed_files` and the file's presence in the main checkout. Publish checks
+  get private copies of ignored, untracked seeds after staging. I keep
+  seeds out of commits and their contents out of logs. I use trusted
+  checks because seeds can include local credentials.
 - Checks run with `TMPDIR`, `TMP` and `TEMP` set to a fresh, private
   `<layout root>/+tmp` that is removed with the staging layout. A tool cache
   that defaults to `$TMPDIR` (phpstan without `tmpDir`) is therefore cold on
@@ -304,7 +314,12 @@ rule: the README's [Confirmation gate](https://github.com/dickwu/git-strata/blob
   checkpointed and listed in `data.regenerable`.
 - Never `rm` after an `Unknown` outcome.
 
-Publish messages default to distinct latest manual checkpoint subjects in the
+For a [strict flow](reference.md#flows), I can set `strict_publish.message`
+and override it by repo with `strict_publish.message_for`. Without either,
+I get the newest usable manual checkpoint subject for that session and repo,
+or the generated subject if there is none.
+
+Ordinary publish messages default to distinct latest manual checkpoint subjects in the
 unpublished window (not those of a `snapshot`), with a bounded body listing messages. `-m` and
 `--message-for REPO=TEXT` override them. Empty/control/reserved-trailer messages
 are refused; reserved-key errors name the line and its one-based number in

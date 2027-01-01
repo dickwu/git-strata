@@ -600,6 +600,14 @@ repo-relative paths by repo, and `strict_publish.tests` to the first steps'
 names in order. Follow them with one review loop and `gate: "publish"`.
 The daemon must support `publish.strict_plan`. Dry runs make no plan.
 
+- I can set `strict_publish.message` to a string such as
+  `"fix: {{ change }}"` and `strict_publish.message_for` to a map such as
+  `{"hub":"fix(hub): {{ change }}"}`. I supply `change` in `vars` or with
+  `--var change=TEXT`. I use only repos in `paths`. The per-repo text
+  wins, then the shared text, then the latest usable manual checkpoint
+  subject for this session and repo, then `strata publish ID (REPO)`.
+  I use plain text and keep secrets out of messages. The plan pins the
+  rendered text before tests start.
 - Run tests and review in the directory provided. Keep build outputs under
   `$STRATA_FLOW_OUTPUT_DIR`. Changing an input discards the result and
   parks the run for retesting. Use `{{ review.diff }}` and the baseline
@@ -608,15 +616,20 @@ The daemon must support `publish.strict_plan`. Dry runs make no plan.
 - Fix in the source session only when the loop calls `fix`. The runner
   takes fresh checkpoints and repeats all required tests before review.
   Never skip a required step or substitute another publish command.
-- For `detail.gate: "publish"`, the human runs `detail.command` in a
-  terminal. That command resumes the flow and checks the same plan before
-  confirmation. Read `flow status RUN_ID` for `runs[].evidence` and the
-  `plan_id` on each verified step.
+- The strict publish gate pauses for confirmation only when the publish
+  will push to a repo with `publish.push = true` and `publish.confirm = true`.
+  For `detail.gate: "publish"` I give the human `detail.command` to run in
+  a terminal. It resumes the flow and checks the same plan before confirmation.
+  With `publish.push = false` I publish immediately to the local chain.
+  Only the later `git-strata push REPO` is gated if confirmation is required.
+  I read `flow status RUN_ID` for `runs[].evidence` and each verified step's
+  `plan_id`.
 
-- Steps run with stdin `/dev/null` and no TTY. A gated command (`publish`,
-  `push`, `deps approve`) stops the run at `waiting_human`: hand the human
-  `detail.command`, then run `detail.resume`. Never fake a terminal and never
-  edit `run.json`.
+- I run ordinary command steps with stdin `/dev/null` and no TTY. If a
+  child command needs confirmation, I give the human `detail.command`,
+  then run `detail.resume` after the human finishes. The strict publish
+  gate above already resumes in the human's terminal. I never fake a
+  terminal or edit `run.json`.
 - **`review_loop`** (needs `--session`): each round writes
   `reviews/r<ROUND>-<SCOPE>/request.json`, runs `review`, then reads the
   round's `verdict.json`. A reviewer step ends with `git-strata handoff

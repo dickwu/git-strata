@@ -51,6 +51,14 @@ startup refresh and its CLI fallback ship no notes or local memory paths.
 
 ## Strict flow observation
 
+I render strict flow commit messages in the CLI and reuse the existing
+`publish_prepare` fields `message` and `message_for`. I omit the new flow
+definition fields when unset. I keep the same RPCs and store schema.
+I pin `seed_files` in the existing rule map for checked plans. When I
+execute an older plan without that key I keep its checks unseeded.
+An older executor refuses a new checked plan on rule comparison. I
+upgrade the daemon before executing such a plan.
+
 I require `publish.strict_plan` for strict flows, including on the
 negotiated `publish_prepare` call after checkpointing. I use its existing
 probe to check `memory.strict.v1`. Only a strict flow with that capability

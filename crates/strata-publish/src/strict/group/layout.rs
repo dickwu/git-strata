@@ -107,6 +107,18 @@ pub(super) fn place(
         }
         let expected = part.validation.as_ref().map(|v| &v.deps);
         let sealed = dependencies(ctx, name, &dir, expected).map_err(|e| at_repo(e, name))?;
+        // Seeds never reach git.stage, including on deletion paths. Protect
+        // the copies just like the exported inputs until checks finish.
+        if part.rules.contains_key("seed_files") {
+            let (cfg, git) = ctx.sessions.repo_handles(name)?;
+            let seeds = strata_session::seed_for_checks(cfg, git, &dir, &part.tree)
+                .map_err(|e| at_repo(e, name))?;
+            for seed in seeds {
+                let path = RepoPath::try_from(format!("{name}/{seed}"))?;
+                let attrs = strata_apfs::attrs_of(root, &path)?;
+                inputs.files.push((path, attrs));
+            }
+        }
         inputs
             .installs
             .insert(name.clone(), sealed.inputs_hash.clone());

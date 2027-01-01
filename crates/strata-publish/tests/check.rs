@@ -3,6 +3,7 @@
 mod support;
 
 use std::fs;
+use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 
 use strata_publish::{Staged, check, stage};
@@ -173,6 +174,91 @@ fn staging_has_the_publishing_repos_sealed_deps() {
     assert!(!names.contains("node_modules"), "{names}");
 }
 
+#[test]
+fn staging_seeds_the_checked_tree_only_and_never_the_index() {
+    let mut fx = Fx::with(&["tool"]);
+    let main = fx.main("tool");
+    fx.sb.commit(&main, &[(".gitignore", b"node_modules/\nnext-env.d.ts\nconfig/*.local\n")], "ignore generated files");
+    fx.sb.git(&main, &["push", "-q", "origin", "main"]);
+    fx.sb.write(&main, "next-env.d.ts", b"generated\n");
+    fx.sb.write(&main, "config/app.local", b"settings\n");
+    fx.sb.write(&main, "config/other.local", b"private\n");
+    fx.cfg_mut("tool").seed_files = Some(rps(&["next-env.d.ts", "config/app.local", "config/missing.local"]));
+    let probe = recorder(&fx, "typecheck", r#"set -eu
+test "$(cat next-env.d.ts)" = generated
+test "$(cat config/app.local)" = settings
+test ! -e config/other.local
+test ! -e config/missing.local
+test -z "$(git ls-files -- next-env.d.ts config)"
+echo private-copy > next-env.d.ts"#);
+    // The standalone staging API prepares the layout before the caller
+    // supplies its commands to check(), as it does for sealed dependencies.
+    let (st, s) = staged(&fx, &["tool"]);
+    assert_eq!(check(&cfg_with(&fx, &[probe]), &st.worktree).unwrap().ran, 1);
+    for dir in [main.clone(), fx.ws(&s, "tool")] {
+        assert_eq!(fs::read(dir.join("next-env.d.ts")).unwrap(), b"generated\n");
+    }
+    let names = fx.sb.git(&main, &["ls-tree", "-r", "--name-only", st.tree.as_str()]);
+    assert!(!names.contains("next-env.d.ts") && !names.contains("config/"), "{names}");
+}
+
+#[test]
+fn check_seeds_reject_escapes_oversize_files_and_changes_to_tracking_or_ignores() {
+    let fx = Fx::with(&["tool"]);
+    let main = fx.main("tool");
+    let (st, _) = staged(&fx, &["tool"]);
+    let seed = |path: &str| {
+        let mut cfg = cfg_with(&fx, &["true".into()]);
+        cfg.seed_files = Some(rps(&[path]));
+        strata_session::seed_for_checks(&cfg, fx.git_of("tool"), &st.worktree, &st.tree)
+    };
+    let outside = fx.sb.state.join(".DS_Store");
+    fs::write(&outside, "must stay outside").unwrap();
+    symlink(&fx.sb.state, main.join("source-link")).unwrap();
+    symlink(&fx.sb.state, st.worktree.join("dest-link")).unwrap();
+    fx.sb.write(&main, "dest-link/.DS_Store", b"source\n");
+    assert_eq!(reason(&seed("source-link/.DS_Store").unwrap_err()), Some("symlink"));
+    assert_eq!(reason(&seed("dest-link/.DS_Store").unwrap_err()), Some("parent_not_directory"));
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "must stay outside");
+    let source = main.join(".DS_Store");
+    for target in [outside.as_path(), std::path::Path::new("../outside"), std::path::Path::new("dest-link/.DS_Store")] {
+        symlink(target, &source).unwrap();
+        assert_eq!(reason(&seed(".DS_Store").unwrap_err()), Some("unsafe_seed_link"));
+        fs::remove_file(&source).unwrap();
+    }
+    fs::File::create(&source).unwrap().set_len(16 * 1024 * 1024 + 1).unwrap();
+    assert_eq!(seed(".DS_Store").unwrap_err().code, Code::TooLarge);
+    assert!(!st.worktree.join(".DS_Store").exists());
+    fs::remove_file(&source).unwrap();
+    symlink("src/index.ts", &source).unwrap();
+    seed(".DS_Store").unwrap();
+    assert_eq!(fs::read_link(st.worktree.join(".DS_Store")).unwrap(), PathBuf::from("src/index.ts"));
+
+    assert_eq!(reason(&seed("src/index.ts").unwrap_err()), Some("tracked"));
+    fx.sb.write(&main, "not-ignored", b"private");
+    assert_eq!(reason(&seed("not-ignored").unwrap_err()), Some("not_ignored"));
+    assert_eq!(fs::read(st.worktree.join("src/index.ts")).unwrap(), b"export const a = 2\n");
+}
+
+#[test]
+fn check_seeds_honor_default_candidates_and_explicit_opt_out() {
+    let mut fx = Fx::with(&["tool"]);
+    let main = fx.main("tool");
+    fx.sb.commit(&main, &[(".gitignore", b"node_modules/\n.env\n.env.local\n")], "ignore local settings");
+    fx.sb.git(&main, &["push", "-q", "origin", "main"]);
+    fx.sb.write(&main, ".env", b"seed\n");
+    fx.sb.write(&main, "CLAUDE.md", b"not ignored\n");
+    symlink("../outside", main.join(".env.local")).unwrap();
+    fx.cfg_mut("tool").checks = vec!["true".into()];
+    let (st, _) = staged(&fx, &["tool"]);
+    assert_eq!(fs::read(st.worktree.join(".env")).unwrap(), b"seed\n");
+    assert!(!st.worktree.join("CLAUDE.md").exists());
+    assert!(!st.worktree.join(".env.local").is_symlink());
+    fx.cfg_mut("tool").seed_files = Some(vec![]);
+    let (other, _) = staged(&fx, &["tool"]);
+    assert!(!other.worktree.join(".env").exists());
+}
+
 /// check-tmpdir: every check runs with TMPDIR/TMP/TEMP in `<layout>/+tmp`,
 /// created before it runs; it leaves with the layout; no checks → no dir.
 #[test]
@@ -228,7 +314,10 @@ fn tmpdir_in_the_way_is_a_check_failure_and_xdg_is_kept() {
     let ran = recorder(&fx, "ran", "exit 0");
     let e = check(&cfg_with(&fx, &[ran]), &st.worktree).unwrap_err();
     assert_eq!(e.code, Code::CheckFailed, "{e:?}");
-    let msg = e.detail.as_ref().unwrap()["spawn_error"].as_str().unwrap().to_string();
+    let detail = e.detail.as_ref().unwrap();
+    assert!(detail["exit_code"].is_null());
+    assert_eq!(detail["output_tail"], "");
+    let msg = detail["spawn_error"].as_str().unwrap().to_string();
     assert!(msg.contains("+tmp"), "{msg}");
     assert_eq!(log(&fx), "", "no check process started");
     assert!(!st.layout_root().exists());

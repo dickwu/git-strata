@@ -370,7 +370,8 @@ fn the_design_mapping_table() {
         judged(&envelope("Corrupt", Some("store"), None)),
         Judged::Corrupt(StepError {
             code: "Corrupt".into(),
-            reason: Some("store".into())
+            reason: Some("store".into()),
+            detail: None,
         })
     );
     // Any other code goes to the error policy, with code and reason.
@@ -385,11 +386,32 @@ fn the_design_mapping_table() {
                 reason: "exit_status",
                 error: Some(StepError {
                     code: code.into(),
-                    reason: reason.map(str::to_owned)
+                    reason: reason.map(str::to_owned),
+                    detail: None,
                 })
             }
         );
     }
+}
+
+#[test]
+fn strict_check_detail_accepts_old_runs_and_bounds_old_daemon_output() {
+    let old = json!({"code":"CheckFailed","reason":null});
+    let step: StepError = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(serde_json::to_value(step).unwrap(), old);
+
+    let mut record = old;
+    record["detail"] = json!({
+        "command":"private command", "exit_code":7,
+        "output_tail":format!("{}private output", "汉".repeat(6000)),
+        "unrelated":"discard this field"
+    });
+    let step: StepError = serde_json::from_value(record).unwrap();
+    assert!(!format!("{step:?}").contains("private"));
+    let saved = serde_json::to_value(step).unwrap();
+    let tail = saved["detail"]["output_tail"].as_str().unwrap();
+    assert!(tail.len() <= 8192 && tail.ends_with("private output"));
+    assert!(saved["detail"].get("unrelated").is_none());
 }
 
 #[test]

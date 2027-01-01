@@ -277,6 +277,71 @@ fn any_change_of_a_selected_path_expires_the_plan() {
 }
 
 #[test]
+fn checked_plans_pin_seed_configuration_but_commit_only_the_reviewed_tree() {
+    let mut fx = fx();
+    let main = fx.main(TOOL);
+    fx.cfg_mut(TOOL).seed_files = Some(rps(&[".DS_Store"]));
+    fx.cfg_mut(TOOL).checks = vec!["grep -qx current .DS_Store".into()];
+    fs::write(main.join(".DS_Store"), "original\n").unwrap();
+    let (session, request) = edited(&fx, TOOL, "src/index.ts", b"changed\n");
+    let plan = plan(vec![prepare(&fx, TOOL, &request).unwrap()], vec![]);
+    assert_eq!(
+        plan.repos[0].rules["seed_files"],
+        serde_json::json!([".DS_Store"])
+    );
+    assert!(!serde_json::to_string(&plan).unwrap().contains("original"));
+
+    fx.cfg_mut(TOOL).seed_files = Some(vec![]);
+    let e = verify(&fx, TOOL, &plan, &[]).unwrap_err();
+    expired(&e, "config_changed");
+    assert_eq!(e.detail.unwrap()["fields"][0]["key"], "seed_files");
+    fx.cfg_mut(TOOL).seed_files = Some(rps(&[".DS_Store"]));
+    fs::write(main.join(".DS_Store"), "current\n").unwrap();
+    fs::write(fx.ws(&session, TOOL).join(".DS_Store"), "session\n").unwrap();
+    verify(&fx, TOOL, &plan, &[]).unwrap();
+    let done = publish(&fx, TOOL, &plan, &[]).unwrap();
+    assert_eq!(done.checks_ran, 1);
+    assert_eq!(
+        commit_tree(&fx, TOOL, done.commit.as_str()),
+        plan.repos[0].tree.as_str()
+    );
+    assert!(
+        fx.sb
+            .git(&main, &["ls-tree", done.commit.as_str(), ".DS_Store"])
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_candidate_that_stops_ignoring_a_seed_is_refused_before_checks() {
+    let mut fx = fx();
+    fx.cfg_mut(TOOL).seed_files = Some(rps(&[".DS_Store"]));
+    fx.cfg_mut(TOOL).checks = vec!["false".into()];
+    fs::write(fx.main(TOOL).join(".DS_Store"), "local\n").unwrap();
+    let (_, request) = edited(&fx, TOOL, ".gitignore", b"node_modules/\n.cache/\n");
+    let plan = plan(vec![prepare(&fx, TOOL, &request).unwrap()], vec![]);
+    let before = delivered(&fx, TOOL);
+    let error = publish(&fx, TOOL, &plan, &[]).unwrap_err();
+    assert_eq!(error.code, Code::InvalidInput);
+    assert_eq!(reason(&error), Some("not_ignored"));
+    assert_eq!(delivered(&fx, TOOL), before);
+}
+
+#[test]
+fn a_plan_without_the_seed_rule_keeps_its_original_unseeded_checks() {
+    let mut fx = fx();
+    fx.cfg_mut(TOOL).seed_files = Some(rps(&[".DS_Store"]));
+    fx.cfg_mut(TOOL).checks = vec!["test ! -e .DS_Store".into()];
+    fs::write(fx.main(TOOL).join(".DS_Store"), "local\n").unwrap();
+    let (_, request) = edited(&fx, TOOL, "src/index.ts", b"changed\n");
+    let mut part = prepare(&fx, TOOL, &request).unwrap();
+    part.rules.remove("seed_files");
+    let plan = plan(vec![part], vec![]);
+    verify(&fx, TOOL, &plan, &[]).unwrap();
+    assert_eq!(publish(&fx, TOOL, &plan, &[]).unwrap().checks_ran, 1);
+}
+
+#[test]
 fn the_same_content_told_another_way_is_no_change() {
     let fx = fx();
     let session = fx.new_session(&[TOOL]);

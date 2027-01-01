@@ -767,15 +767,23 @@ design §6.1 第 2 步把接法交给构建者；增补 2 定为影子仓库，g
 
 `seed_plan(cfg, git, main, base, tree)` 对每个条目 `p`（序号 `index`）依次判定 [我的决定 D9]：
 
-1. **来源**：`lstat(main/p)`。不存在 → 静默跳过。普通文件 → 继续。符号链接 → 经 `apfs::attrs_of(main, p)` 读出 `FileKind::Symlink { target }`；目标不是 UTF-8 → 显式：`InvalidInput`（`reason: "link_not_utf8"`）；候选：跳过（store 只记 UTF-8 的路径与链接目标，module-rulings "Recorded paths and link targets are UTF-8"：要在 `create_session` 之前拒绝或跳过，之后才发现就只能报 `Unknown`）；否则继续；主 checkout 里 `p` 的某一级上级是符号链接（`attrs_of` 逐级不跟随，给 `NotDirectory`）→ 显式：`NotDirectory`（`reason: "symlink"`）；候选：跳过（module-rulings "A symlink is recreated, never cloned"；§5.3 末尾的 `seed_files`）。目录 → 显式：`IsDirectory`；候选：跳过。FIFO、socket、设备 → 显式：`NotFile`（`detail.file_type`）；候选：跳过。候选在下面任何一条不满足时同样静默跳过，不报错、不告警（review M10：上一版把类型检查排在候选过滤之前，一个是目录的缺省项就能让 `new` 失败）。
+1. **来源**：我用 `apfs::attrs_of(main, p)` 逐级检查来源，不跟随上级目录中的符号链接。不存在 → 静默跳过。普通文件 → 继续。符号链接 → 读出 `FileKind::Symlink { target }`；目标不是 UTF-8 → 显式：`InvalidInput`（`reason: "link_not_utf8"`）；候选：跳过（store 只记 UTF-8 的路径与链接目标，module-rulings "Recorded paths and link targets are UTF-8"：要在 `create_session` 之前拒绝或跳过，之后才发现就只能报 `Unknown`）；否则继续；主 checkout 里 `p` 的某一级上级是符号链接（`attrs_of` 逐级不跟随，给 `NotDirectory`）→ 显式：`NotDirectory`（`reason: "symlink"`）；候选：跳过（module-rulings "A symlink is recreated, never cloned"；§5.3 末尾的 `seed_files`）。目录 → 显式：`IsDirectory`；候选：跳过。FIFO、socket、设备 → 显式：`NotFile`（`detail.file_type`）；候选：跳过。候选在下面任何一条不满足时同样静默跳过，不报错、不告警（review M10：上一版把类型检查排在候选过滤之前，一个是目录的缺省项就能让 `new` 失败）。
 2. **被跟踪**：`git.tree_contains(tree, p)` 为真（`p` 是 tree 里的文件或符号链接，或是被跟踪的目录）→ 显式：`InvalidInput`（`detail = {repo, field: "seed_files", index, rule: "seed_files", reason: "tracked"}`）；候选：跳过。
 3. **落点**（增补 3 "Rooted destinations"）：`p` 的每一级上级 `a`，在基线 generation 目录里 `apfs::attrs_of(base, a)`：不存在或是真目录 → 可以；是符号链接或不是目录 → 显式：`InvalidInput`（`reason: "parent_not_directory"`，`detail.parent = a`）；候选：跳过。`p` 本身在基线目录里已存在 → 显式：`InvalidInput`（`reason: "exists_in_base"`）；候选：跳过。这一条保证之后根之下逐级 `O_NOFOLLOW` 的写一定成功，而不是在 `create_session` 之后才撞上一个被跟踪的符号链接、只能报 `Unknown`。"已存在"与"同一个文件"是磁盘同一性的问题，按卷折叠，不按字节，也不按 `core.ignorecase`（module-rulings "Disk identity follows the volume, git identity follows core.ignorecase" 与 "Mapping disk entries to tracked paths is disk identity"）：`volume_caps(base).case_sensitive` 为假的卷上，`attrs_of` 的逐级查找本身就按卷折叠，种子 `.env` 落在被跟踪的 `.ENV` 上，算作已存在，不会覆盖它；同一份条目表里两个条目的 `case_fold_key` 相同时，后一个与前一个是同一个文件：显式 → `InvalidInput`（`reason: "duplicate"`，`detail.other` 是前一个的序号）；候选：跳过 [我的决定 D9]。大小写敏感的卷上按 `RepoPath` 的字节比较。第 2 步的"被跟踪"与第 4 步的"被 ignore"是 git 的看法，照 gitio 的规则。
 4. **被 ignore**：`git.is_ignored_in_export(base, tree, p)`（gitio.md §5.8 末段）为假 → 显式：`InvalidInput`（`reason: "not_ignored"`）；候选：跳过。判定与工作区建好之后 git 的判定相同：基线里的 `.gitignore`，主 checkout 现在的 `info/exclude`（即 `ensure_shadow` 将要镜像的那份），以及全局排除文件 `core.excludesFile`（增补 1 的 T5 条）。
-5. 通过 → 一条 `SeedSource`：`source = main/p`；是符号链接时 `link` 记第 1 步经 `attrs_of` 读出的目标；`size` 与 `source_mtime` 取自第 1 步的 `lstat`。
+5. 通过 → 一条 `SeedSource`：`source = main/p`；是符号链接时 `link` 记第 1 步经 `attrs_of` 读出的目标；我从第 1 步的 `attrs_of` 取得 `size` 与 `source_mtime`。
 
 `seed_files(plan, to)`：对每条 `SeedSource`，`mkdir_rooted(to, p 的上级, 0o755, parents = true)`。普通文件：`apfs::clone_file_rooted(source, to, p, None)`。符号链接按目标重建，从不克隆、从不跟随：`apfs::symlink_rooted(to, p, link)`，目标字节就是计划里记下的那份（module-rulings "A symlink is recreated, never cloned"）[我的决定 D10]。复制出来的文件与主 checkout 的互相独立（CoW），权限位照来源。`copied` 是复制完成的时刻。它只在 `create_session` 之后被调用，任何失败都由 `new` 记成 `Unknown`；来源在计划与复制之间被换了类型（例如换成 FIFO）也一样。
 
 种子文件不进 checkpoint：它们被 ignore，overlay 本来就跳过；即使会话改了 `.gitignore`，让某个种子文件不再被 ignore，overlay 的排除集合也照样把它挡在外面（overlay.md §5.1 的第 3 项）。`status` 每次都对种子文件重查 ignore，不再被 ignore 时给 `SeedNotIgnored`（§5.5）。
+
+在发布检查中，我用 `seed_for_checks(cfg, git, dir, tree)` 沿用上述选择规则。
+我按候选树和私有索引判断路径是否被跟踪，用 `git.is_ignored(dir, p)`
+读取暂存目录的忽略规则。我从主 checkout 逐级打开普通文件，在检查目录中
+独占创建副本，每个文件最多 16 MiB。我只重建留在仓库内的相对链接，
+不允许经过已有的其他链接。对于显式条目，我用 `unsafe_seed_link`、
+`seed_too_large` 或 `seed_changed` 报告不安全链接、超限或复制时大小变化。
+我跳过缺失的来源和不符合规则的默认候选，不写会话种子记录。
 
 ### 5.4 `resolve`、`select`、`list`
 

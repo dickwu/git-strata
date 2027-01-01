@@ -2,8 +2,9 @@
 //! them under the workspace root without following symlinks.
 
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -13,7 +14,7 @@ use strata_gitio::Git;
 use strata_types::{Code, RepoConfig, RepoPath, StrataError, TreeOid};
 
 use crate::Result;
-use crate::sys::{lstat, rp, special_kind};
+use crate::sys::{lstat, rp};
 
 /// A seed that `seed_plan` accepted: the source's lstat, plus the link
 /// target read by `attrs_of` when the source is a symlink.
@@ -60,6 +61,10 @@ impl From<&SeedRecord> for strata_store::SeedRow {
 /// only. Explicit entries that fail a rule are refused; candidates are
 /// skipped silently.
 pub fn seed_plan(cfg: &RepoConfig, git: &Git, main: &Path, base: &Path, tree: &TreeOid) -> Result<Vec<SeedSource>> {
+    plan(cfg, git, main, base, tree, false)
+}
+
+fn plan(cfg: &RepoConfig, git: &Git, main: &Path, base: &Path, tree: &TreeOid, checks: bool) -> Result<Vec<SeedSource>> {
     let (entries, explicit) = cfg.seed_files();
     let case_sensitive = strata_apfs::volume_caps(base)?.case_sensitive;
     let key = |p: &RepoPath| if case_sensitive { p.as_str().to_string() } else { strata_apfs::case_fold_key(p.as_str()) };
@@ -86,57 +91,41 @@ pub fn seed_plan(cfg: &RepoConfig, git: &Git, main: &Path, base: &Path, tree: &T
             }};
         }
 
-        // 1. source
+        // 1. Inspect the source through pinned parents. A path-based lstat
+        // would already have traversed a linked parent before the check.
         let src = main.join(p.as_str());
-        let Some(m) = lstat(&src).map_err(|e| classify_io_error(&e, IoSide::Read, &src))? else {
-            continue;
+        let attrs = match strata_apfs::attrs_of(main, p) {
+            Ok(attrs) => attrs,
+            Err(e) if e.code == Code::NoSuchPath => continue,
+            Err(e) if e.code == Code::NotDirectory => fail!(
+                Code::NotDirectory,
+                format!("seed file {p} lies under a symlink or non-directory in the main checkout"),
+                json!({ "reason": "symlink" })
+            ),
+            Err(e) => return Err(e),
         };
-        let size = m.len();
-        let mtime = mtime_of(&m);
-        let mut link = None;
-        if m.file_type().is_symlink() {
-            match strata_apfs::attrs_of(main, p) {
-                Ok(a) => match a.kind {
-                    FileKind::Symlink { target } => match target.to_str() {
-                        Some(_) => link = Some(target),
-                        None => fail!(
-                            Code::InvalidInput,
-                            format!("seed file {p}: its link target is not UTF-8"),
-                            json!({ "reason": "link_not_utf8" })
-                        ),
-                    },
-                    // Replaced between lstat and attrs_of: skip or refuse as it now is.
-                    _ => fail!(
-                        Code::InvalidInput,
-                        format!("seed file {p} changed type while it was planned"),
-                        json!({ "reason": "changed" })
-                    ),
-                },
-                Err(e) if e.code == Code::NotDirectory => fail!(
-                    Code::NotDirectory,
-                    format!("seed file {p} lies under a symlink in the main checkout"),
-                    json!({ "reason": "symlink" })
-                ),
-                Err(e) if e.code == Code::NoSuchPath => continue,
-                Err(e) => return Err(e),
+        let size = attrs.size;
+        let mtime = attrs.mtime;
+        let link = match attrs.kind {
+            FileKind::File => None,
+            FileKind::Symlink { target } if target.to_str().is_some() => Some(target),
+            FileKind::Symlink { .. } => fail!(
+                Code::InvalidInput,
+                format!("seed file {p}: its link target is not UTF-8"),
+                json!({ "reason": "link_not_utf8" })
+            ),
+            FileKind::Dir => fail!(Code::IsDirectory, format!("seed file {p} is a directory"), json!({})),
+            kind => {
+                let kind = match kind {
+                    FileKind::Fifo => "fifo",
+                    FileKind::Socket => "socket",
+                    FileKind::CharDevice => "char_device",
+                    FileKind::BlockDevice => "block_device",
+                    _ => unreachable!(),
+                };
+                fail!(Code::NotFile, format!("seed file {p} is a {kind}"), json!({ "file_type": kind }));
             }
-        } else if m.is_dir() {
-            fail!(Code::IsDirectory, format!("seed file {p} is a directory"), json!({}));
-        } else if let Some(kind) = special_kind(&m) {
-            fail!(Code::NotFile, format!("seed file {p} is a {kind}"), json!({ "file_type": kind }));
-        } else {
-            // A regular file: its parents must not be symlinks either.
-            match strata_apfs::attrs_of(main, p) {
-                Ok(_) => {}
-                Err(e) if e.code == Code::NotDirectory => fail!(
-                    Code::NotDirectory,
-                    format!("seed file {p} lies under a symlink in the main checkout"),
-                    json!({ "reason": "symlink" })
-                ),
-                Err(e) if e.code == Code::NoSuchPath => continue,
-                Err(e) => return Err(e),
-            }
-        }
+        };
 
         // 2. tracked
         if git.tree_contains(tree, p)? {
@@ -185,14 +174,89 @@ pub fn seed_plan(cfg: &RepoConfig, git: &Git, main: &Path, base: &Path, tree: &T
         }
 
         // 4. ignored
-        if !git.is_ignored_in_export(base, tree, p)? {
+        // Check directories have a private index. Session bases are
+        // clean exports without a gitfile.
+        let ignored = if checks {
+            git.is_ignored(base, p)?
+        } else {
+            git.is_ignored_in_export(base, tree, p)?
+        };
+        if !ignored {
             fail!(Code::InvalidInput, format!("seed file {p} is not ignored"), json!({ "reason": "not_ignored" }));
+        }
+
+        if checks {
+            if size > CHECK_SEED_LIMIT {
+                fail!(Code::TooLarge, format!("seed file {p} exceeds the check limit"),
+                    json!({ "reason": "seed_too_large", "limit": CHECK_SEED_LIMIT, "size": size }));
+            }
+            if let Some(target) = &link && !check_link(base, p, target)? {
+                fail!(Code::InvalidInput, format!("seed link {p} must stay in the checked tree"),
+                    json!({ "reason": "unsafe_seed_link" }));
+            }
         }
 
         // 5.
         plan.push(SeedSource { path: p.clone(), source: src, link, size, source_mtime: mtime });
     }
     Ok(plan)
+}
+
+// Generated sources and local settings are small. Cap even a source that
+// grows after planning and never follow a replacement at either end.
+const CHECK_SEED_LIMIT: u64 = 16 * 1024 * 1024;
+
+/// Populate a private check directory from the main checkout. There is no
+/// unique source workspace in a multi-session publish. Only the candidate's
+/// ignore rules and tracked files decide which local files may be supplied.
+pub fn seed_for_checks(cfg: &RepoConfig, git: &Git, dir: &Path, tree: &TreeOid) -> Result<Vec<RepoPath>> {
+    let seeds = plan(cfg, git, &cfg.path, dir, tree, true)?;
+    for seed in &seeds {
+        let p = &seed.path;
+        if let Some(parent) = ancestors(p).last() {
+            strata_apfs::mkdir_rooted(dir, parent, 0o755, true)?;
+        }
+        if let Some(target) = &seed.link {
+            strata_apfs::symlink_rooted(dir, p, target.as_os_str())?;
+            continue;
+        }
+        let src = strata_apfs::open_rooted_file(&cfg.path, p)?;
+        let mode = src.metadata().map_err(|e| classify_io_error(&e, IoSide::Read, &seed.source))?.mode();
+        let mut dst = strata_apfs::create_file_rooted(dir, p, mode & 0o700)?;
+        let n = std::io::copy(&mut src.take(CHECK_SEED_LIMIT + 1), &mut dst)
+            .map_err(|e| classify_io_error(&e, IoSide::Write, &dir.join(p.as_str())))?;
+        if n != seed.size {
+            return Err(StrataError::new(Code::Drift, format!("seed file {p} changed while being copied"))
+                .with_detail(json!({ "reason": "seed_changed", "path": p })));
+        }
+    }
+    Ok(seeds.into_iter().map(|seed| seed.path).collect())
+}
+
+/// A link can go up from its own parent, but never above the repo or
+/// through a second link in the candidate. Do not resolve it on the host.
+fn check_link(dir: &Path, path: &RepoPath, target: &Path) -> Result<bool> {
+    let mut at = PathBuf::from(path.as_str());
+    at.pop();
+    let mut descending = false;
+    for component in target.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir if !descending && at.pop() => {}
+            Component::Normal(name) => {
+                descending = true;
+                at.push(name);
+            }
+            _ => return Ok(false),
+        }
+    }
+    let Ok(p) = RepoPath::try_from(at.to_string_lossy().into_owned()) else { return Ok(false) };
+    match strata_apfs::attrs_of(dir, &p) {
+        Ok(a) => Ok(matches!(a.kind, FileKind::File)),
+        Err(e) if e.code == Code::NoSuchPath => Ok(true),
+        Err(e) if e.code == Code::NotDirectory => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// Clone the planned seeds into workspace `to`, under the root, never

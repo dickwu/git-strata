@@ -95,6 +95,18 @@ repos to publish, with distinct literal repo-relative selectors. Each repo
 must contribute a candidate. A request with nothing left to publish cannot
 earn test evidence.
 
+I can give `strict_publish.message` as a string and
+`strict_publish.message_for` as a map from selected repo names to strings.
+I validate both as flow-level templates, so a later capture or review
+variable cannot supply the text. I render them once per new plan with
+the same raw interpolation as an argv element, using the pre-wait's
+source context. In a per-repo override I resolve `repo`, `repo_dir` and
+`repo_main` for that repo. I use the override first, then the shared text.
+When both are absent I take the latest usable manual checkpoint subject
+in that session and repo through the round's checkpoint, even if a prior
+publish used it. I skip automatic snapshot and merge labels. With no
+subject I keep `strata publish ID (REPO)`.
+
 F17 requires the named test commands first, in order, followed by exactly one
 `review_loop` and one `gate: "publish"`. Ordinary steps such as a deps gate
 can follow. Each test, reviewer and fixer chooses a selected repo, falling
@@ -153,8 +165,11 @@ the caller's permissions.
    tests before another review in the same round.
 6. `gate: "publish"` checks the test records, the recorded approval and the
    request and verdict on disk. It verifies the plan and export again on
-   resume, including `--rerun`. A guarded push stops at `waiting_human`.
-   The human runs `git-strata flow resume RUN_ID` in a terminal. This rechecks
+   resume, including `--rerun`. I stop for confirmation at `waiting_human`
+   only if the publish itself pushes to a repo with both `publish.push`
+   and `publish.confirm` enabled. With push off I commit to the local
+   chain immediately. I apply confirmation to a later push if required.
+   For a guarded publish the human runs `git-strata flow resume RUN_ID` in a terminal. This rechecks
    evidence before the ordinary TTY and daemon confirmation for that plan.
    No child is handed a terminal. A moved target or changed source at this
    gate stops delivery. Inspect `git-strata publish status PLAN_ID`. Start a
@@ -167,6 +182,11 @@ step's `evidence` agree on `run_id`, `round`, `scope` and `version`.
 The version contains the plan ID, all baseline and candidate tree IDs, and
 the fingerprint of this export. Legacy definitions, runs, requests and
 verdicts remain v1. A v1 verdict cannot approve a strict review.
+
+When a publish check fails, I keep its command, exit code and bounded
+output tail in the failed step's `error.detail` and private `run.log`.
+I return them for both `park` and `abort`. I keep commands and output
+out of transition summaries and webhooks.
 
 ### Inspecting a completed strict flow
 

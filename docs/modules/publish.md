@@ -429,6 +429,18 @@ o = `publish_chain.origin`，c = 链顶，a = 锚点。前移只在 repo 写锁�
 
 ### 5.5 检查
 
+我在候选树和依赖集合确定后、第一条检查开始前调用
+[`seed_for_checks`](session.md#53-种子文件seed_plan-与-seed_files)。
+我从主 checkout 取当前种子文件，避免在多个会话中任选一个会话的本地改动。
+我只往检查目录写副本，不把种子加入索引、候选树或安装输入快照。
+我在组合验证、执行前复查和无头重放的检查中也使用同一套规则。
+组合检查改写种子副本时，我按 `group_input_changed` 拒绝。
+
+我用同一条管道按到达顺序读取 stdout 和 stderr，在 `CheckFailed.detail`
+中保留 `command`、`exit_code` 和末尾最多 8 KiB 的 `output_tail`。
+我在进程被信号终止或没有启动时返回空退出码，并分别附上 `signal` 或
+`spawn_error`。启动失败时输出为空字符串。
+
 `RepoConfig::validate_commands` 在建目录、`attach_staging`、`gitio::stage` 之前就跑。argv 里有 `--write`，或 `cs-fix` 没有 `--dry-run` → `CheckMutates`，检查进程不启动，不建目录。闸门过了之后，在 `<布局根>/<repo>` 里按序跑 `checks`，cwd 是该目录，不经 shell（config.md §2.4）。非零退出 → 先删掉布局根（§5.2 第 5 步），删完才返回 `CheckFailed`，`detail` 带命令、退出码、输出末尾 8 KiB。不提交。删不完则不是 `CheckFailed`。
 
 **临时目录**（check-tmpdir，0.2.x）：第一条检查启动前建 `<布局根>/+tmp`（0700），每条检查的 `TMPDIR`（带结尾 `/`）、`TMP`、`TEMP` 都指向它。它随布局根一起删（`CheckFailed` 时、发布成功收尾时；会话 `rm` 时整个会话根进 trash）。不同发布、不同会话之间不共享：工具写在 `$TMPDIR` 里的缓存（例如没设 `tmpDir` 的 phpstan 结果缓存）不会再指向已删掉的会话或旧布局里的 `vendor/`。代价是这类缓存每次发布都是冷的；每次布局路径不同、依赖是克隆进布局的，跨发布复用本身就会引用已删的路径。`XDG_CACHE_HOME` 不改：用它的工具按内容做键，改成每次发布的目录只会让它们变冷。`+` 不是合法的 repo 名字字符，所以 `+tmp` 不会和兄弟 repo 撞名。建不了 → 按启动失败处理（`CheckFailed`，`spawn_error` 带 `+tmp` 路径，布局根先删）。布局根因 `Unknown` 留下时，`+tmp` 跟着留下，随布局根一起处理。无头重放（resolve.rs）同样调 `check`，那里的 `+tmp` 在 `daemon/push/<pid>-<stamp>/` 场景里，随场景删除。macOS 的 Unix socket 路径上限是 104 字节；默认根下 `TMPDIR` 约 80 字节，在 `$TMPDIR` 里建 socket 的检查只剩很短的文件名余量，`paths.root` 更深时会失败。这是把目录放在布局根里换来的（随布局清理、和会话同生命周期）。只有 `checks` 换临时目录；`install`、`dev exec` 和 agent 自己的 hook 沿用调用方的环境（检查本来就去掉全部 `GIT_*`）。
@@ -1050,6 +1062,12 @@ exports `PlanRepo.tree` for tests and review and compares it against
 `target.base_tree`. An approval is local to that run, round, scope and
 export. The daemon still verifies source, settings, target, staging and
 claims on execution. A source fix starts a new plan with new test evidence.
+
+For a repo with checks I pin the `seed_files` setting in `PlanRepo.rules`.
+I distinguish default candidates (`null`) from an explicit list, including
+an empty list. A changed setting expires the plan. I read the current
+files only for the checks and store no seed contents in the plan.
+For an older plan without that rule I keep the original unseeded checks.
 
 **`strict::prepare(ctx, ask)`** pins one repo and returns a `PlanRepo`:
 

@@ -1158,6 +1158,36 @@ fn violations_never_quote_values_commands_or_malformed_names() {
 }
 
 #[test]
+fn strict_messages_use_flow_references_and_only_selected_repos() {
+    let mut doc: Value = serde_json::from_str(include_str!(
+        "../../../../examples/flows/release-strict.json"
+    ))
+    .unwrap();
+    doc["strict_publish"]["message"] = json!("fix: {{ topic }}");
+    doc["strict_publish"]["message_for"] = json!({"hub":"fix(hub): {{ ticket }}"});
+    let vars = &[("topic", "new subject")];
+    check_with(doc.clone(), vars, &[]).unwrap();
+    invalid(check(doc.clone()), "F3", None, "strict_publish.message");
+    let mut bad = doc.clone();
+    bad["strict_publish"]["message_for"]["web"] = json!("not selected");
+    invalid(
+        check_with(bad, vars, &[]),
+        "F17",
+        None,
+        "strict_publish.message_for",
+    );
+    for template in ["{{ undefined }}", "{{ ticket", "{{ review.round }}"] {
+        doc["strict_publish"]["message_for"]["hub"] = json!(template);
+        invalid(
+            check_with(doc.clone(), vars, &[]),
+            "F3",
+            None,
+            "strict_publish.message_for.hub",
+        );
+    }
+}
+
+#[test]
 fn strict_release_validates_only_with_mandatory_tests_review_and_publication() {
     let doc: Value = serde_json::from_str(include_str!(
         "../../../../examples/flows/release-strict.json"

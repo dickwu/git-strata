@@ -408,6 +408,13 @@ impl<'a> Validator<'a> {
             for repo in strict.paths.keys() {
                 self.step_repo(at, "strict_publish.paths", repo)?;
             }
+            if let Some(message) = &strict.message {
+                self.template(at, Phase::Flow, "strict_publish.message", message, false)?;
+            }
+            for (repo, message) in &strict.message_for {
+                let field = format!("strict_publish.message_for.{repo}");
+                self.template(at, Phase::Flow, &field, message, false)?;
+            }
         }
         self.env(at, Phase::Flow, "env", &flow.env)?;
         self.webhooks()
@@ -974,6 +981,17 @@ pub(crate) fn strict_flow(flow: &Flow, skip: &BTreeSet<String>) -> Result<()> {
         return Ok(());
     };
     let review = strict.review_index();
+    if strict
+        .message_for
+        .keys()
+        .any(|r| !strict.paths.contains_key(r))
+    {
+        return Err(At::FLOW.fail(
+            "F17",
+            "strict_publish.message_for",
+            "give messages only for repos in strict_publish.paths",
+        ));
+    }
     let selected = |repo: Option<&RepoName>| {
         repo.or(flow.repo.as_ref())
             .is_some_and(|r| strict.paths.contains_key(r))

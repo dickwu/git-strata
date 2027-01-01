@@ -2664,6 +2664,12 @@ preflight returns the error with `detail.repo` and the available
 `detail.group_validation` rows. A command failure names `check_kind`
 (`checks` or `group_checks`), index and output tail.
 
+I use the [publish seed policy](publish.md#55-检查) for configured
+checks, including checks of the replayed tip before a headless push.
+I build the private index first, then supply ignored, untracked files
+from the main checkout. I report `command`, `exit_code` and up to
+8 KiB of `output_tail` on `CheckFailed`.
+
 **`publish_status`** waits for no queue and no lock, fetches nothing and writes
 nothing. It also answers for a plan that is running, done or past its expiry,
 until gc deletes the plan (store.md "Schema v10").

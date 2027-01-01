@@ -51,6 +51,11 @@ pub struct Flow {
 pub struct StrictPublish {
     pub paths: BTreeMap<RepoName, Vec<RepoPath>>,
     pub tests: Vec<String>,
+    /// Raw text templates, rendered once when a new plan is captured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub message_for: BTreeMap<RepoName, String>,
 }
 
 impl StrictPublish {

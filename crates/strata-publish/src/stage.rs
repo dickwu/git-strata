@@ -1048,6 +1048,7 @@ pub(crate) fn build(
     plan: &Plan,
     prep: &crate::siblings::Prepared,
     select: Select,
+    seed_checks: bool,
 ) -> Result<Staged> {
     let root = ctx.deps.paths.root.clone();
     let (layout, rel) = layout_rel(ctx, &plan.layout_session, group.id)?;
@@ -1140,6 +1141,11 @@ pub(crate) fn build(
                 &l,
             )?;
         }
+        // No seed can affect the git index, candidate tree or a dependency
+        // install snapshot. The group path populates its own shared layout.
+        if seed_checks {
+            strata_session::seed_for_checks(ctx.cfg, ctx.git, &worktree, &tree)?;
+        }
         Ok(Staged {
             worktree,
             gitdir,
@@ -1178,5 +1184,5 @@ pub fn stage(ctx: &Ctx, group: &ReleaseGroup, base: &CommitOid) -> Result<Staged
             &prep.missing,
         ));
     }
-    build(ctx, group, base, &plan, &prep, Select::PinnedOnly)
+    build(ctx, group, base, &plan, &prep, Select::PinnedOnly, true)
 }

@@ -38,7 +38,29 @@ pub(crate) fn tail(bytes: &[u8]) -> String {
             s += 1;
         }
     }
-    String::from_utf8_lossy(&bytes[s..]).into_owned()
+    let text = String::from_utf8_lossy(&bytes[s..]);
+    // Replacement characters for malformed bytes can expand the tail.
+    let start = text.ceil_char_boundary(text.len().saturating_sub(CHECK_OUTPUT_TAIL));
+    text[start..].to_owned()
+}
+
+/// Drain the pipe without accumulating a build's entire output in memory.
+fn read_tail(mut stream: impl Read) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(2 * CHECK_OUTPUT_TAIL + 1);
+    loop {
+        let n = stream
+            .by_ref()
+            .take(CHECK_OUTPUT_TAIL as u64)
+            .read_to_end(&mut out)?;
+        if n < CHECK_OUTPUT_TAIL {
+            return Ok(out);
+        }
+        // Even at exact block boundaries tail() needs to distinguish a
+        // truncated prefix from a stream that began on an invalid byte.
+        if out.len() > CHECK_OUTPUT_TAIL {
+            out.drain(..out.len() - CHECK_OUTPUT_TAIL - 1);
+        }
+    }
 }
 
 /// The environment of every check, wherever it runs.
@@ -59,34 +81,27 @@ pub(crate) fn private_env(cmd: &mut Command, tmp: &Path) {
 }
 
 /// Run one check with `cwd` = the staged repo directory, no shell, stdin
-/// closed, stdout and stderr captured together (in order of arrival per
-/// stream; the tail is what the detail keeps).
+/// closed, stdout and stderr captured in one pipe in order of arrival.
 fn run_one(
     argv: &[String],
     cwd: &Path,
     tmp: &Path,
 ) -> std::io::Result<(Option<i32>, Option<i32>, Vec<u8>)> {
     let _stage = strata_types::stage::start_on(Stage::Check, Some(&argv.join(" ")));
+    let (reader, writer) = std::io::pipe()?;
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..])
         .current_dir(cwd)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stdout(writer.try_clone()?)
+        .stderr(writer);
     private_env(&mut cmd, tmp);
     let mut child = cmd.spawn()?;
-    let mut err = child.stderr.take().unwrap();
-    let errs = std::thread::spawn(move || {
-        let mut v = Vec::new();
-        let _ = err.read_to_end(&mut v);
-        v
-    });
-    let mut out = Vec::new();
-    child.stdout.take().unwrap().read_to_end(&mut out)?;
+    drop(cmd); // Close both parent writers before reading to EOF.
+    let out = read_tail(reader);
     let status = child.wait()?;
-    out.extend(errs.join().unwrap_or_default());
     use std::os::unix::process::ExitStatusExt;
-    Ok((status.code(), status.signal(), out))
+    Ok((status.code(), status.signal(), out?))
 }
 
 /// Name of the per-publish temp dir directly under the layout root. `+` is
@@ -160,7 +175,7 @@ pub(crate) fn run_commands(
                 "command": line, "index": index, "exit_code": code, "signal": signal, "output_tail": tail(&out),
             })),
             Err(e) => Some(
-                json!({ "command": line, "index": index, "exit_code": null, "spawn_error": e.to_string() }),
+                json!({ "command": line, "index": index, "exit_code": null, "output_tail": "", "spawn_error": e.to_string() }),
             ),
         };
         if let Some(mut detail) = failed {
@@ -208,4 +223,30 @@ pub(crate) fn remove_staged_layout(staged: &Path) -> Result<()> {
     };
     let rel = RepoPath::try_from(name.to_string_lossy().into_owned())?;
     remove_layout(root, &rel)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_tail_is_byte_bounded_even_after_lossy_decoding() {
+        for bytes in [vec![0xff; 100_000], "汉".repeat(50_000).into_bytes()] {
+            let mut bytes = bytes;
+            bytes.extend_from_slice(b"final diagnostic\n");
+            let kept = read_tail(bytes.as_slice()).unwrap();
+            assert!(kept.len() <= 2 * CHECK_OUTPUT_TAIL);
+            let text = tail(&kept);
+            assert!(text.len() <= CHECK_OUTPUT_TAIL);
+            assert!(text.ends_with("final diagnostic\n"));
+            assert_eq!(text, tail(&bytes));
+        }
+        // An exact multiple of the read size must still remember that it
+        // discarded a prefix, including the start of a four-byte character.
+        let mut bytes = vec![b'a'; CHECK_OUTPUT_TAIL - 1];
+        bytes.extend_from_slice("\u{10000}".as_bytes());
+        bytes.resize(2 * CHECK_OUTPUT_TAIL, b'b');
+        let kept = read_tail(bytes.as_slice()).unwrap();
+        assert_eq!(tail(&kept), tail(&bytes));
+    }
 }

@@ -6,7 +6,13 @@
   "lock": "hub-release",
   "cutoff": "23:00",
   "defaults": { "error_policy": "park" },
-  "strict_publish": { "paths": { "hub": ["src"] }, "tests": ["test"] },
+  "vars": { "change": "publish reviewed changes" },
+  "strict_publish": {
+    "paths": { "hub": ["src"] },
+    "tests": ["test"],
+    "message": "chore: {{ change }}",
+    "message_for": { "hub": "chore(hub): {{ change }}" }
+  },
   "steps": [
     { "name": "test", "command": "cargo", "args": ["test", "--workspace", "--locked"],
       "timeout_secs": 3600 },

@@ -5,8 +5,11 @@
 //! what is about to be approved. An id approves nothing.
 
 use serde_json::{Value, json};
+use strata_publish::message::{self, Messages};
 use strata_publish::strict::DROPPED;
-use strata_types::{Code, Config, PlanId, RepoConfig, RepoName, RunId, StrataError};
+use strata_types::{
+    CheckpointReason, Code, Config, PlanId, ReleaseGroup, RepoConfig, RepoName, RunId, StrataError,
+};
 
 use crate::args::PublishCmd;
 use crate::cmds::invalid;
@@ -14,7 +17,7 @@ use crate::ctx::Ctx;
 use crate::envelope::Envelope;
 use crate::rpc::{CallError, Kind, Request};
 use crate::tty::{Pins, require_tty_for, stderr_is_tty};
-use crate::{Result, confirm, show};
+use crate::{Result, confirm, ro, show};
 
 pub(crate) const FEATURE: &str = "publish.strict_plan";
 const GROUP_FEATURE: &str = "publish.validate_group";
@@ -47,7 +50,7 @@ pub(crate) fn prepare(
     } else {
         confirm::build_batch(&config, &confirm::parse_from(from)?)?
     };
-    let plan = capture(ctx, &batch, &messages, validate_group, None)?;
+    let plan = capture(ctx, &batch, messages, validate_group, None)?;
     if stderr_is_tty() {
         say(&config, &plan);
         if let Some(id) = plan["plan_id"].as_str() {
@@ -66,9 +69,9 @@ pub(crate) fn prepare(
 pub(crate) fn capture(
     ctx: &Ctx,
     batch: &confirm::Batch,
-    messages: &strata_publish::message::Messages,
+    mut messages: Messages,
     validate_group: bool,
-    memory_run: Option<&RunId>,
+    flow: Option<(&RunId, &Config)>,
 ) -> Result<Value> {
     let status = ctx.probe(None)?;
     strata_client::require_feature(&status, FEATURE)?;
@@ -76,12 +79,15 @@ pub(crate) fn capture(
         strata_client::require_feature(&status, GROUP_FEATURE)?;
     }
     let group = confirm::checkpoint_batch(ctx, batch)?;
+    if let Some((_, config)) = flow {
+        fill_flow_subjects(config, &group, &mut messages)?;
+    }
     let mut ask = json!({
         "group": group,
         "message": messages.message,
         "message_for": messages.message_for,
     });
-    if !validate_group && memory_run.is_none() {
+    if !validate_group && flow.is_none() {
         return ctx.call("publish_prepare", ask, Kind::Write);
     }
     // A restart between the checkpoint and prepare can change the daemon.
@@ -91,7 +97,7 @@ pub(crate) fn capture(
         strata_client::require_feature(&call.status, GROUP_FEATURE)?;
         ask["validate_group"] = json!(true);
     }
-    if let Some(run) = memory_run
+    if let Some((run, _)) = flow
         && strata_client::has_feature(&call.status, "memory.strict.v1")
     {
         add_hint(&mut ask, run);
@@ -112,6 +118,48 @@ pub(crate) fn capture(
         ));
     }
     Ok(plan)
+}
+
+/// A strict flow takes one subject per repo, even if an earlier publish
+/// consumed the normal message window. A later checkpoint cannot rename
+/// this round. The chosen subject travels as a plain per-repo override.
+fn fill_flow_subjects(
+    config: &Config,
+    group: &ReleaseGroup,
+    messages: &mut Messages,
+) -> Result<()> {
+    if messages.message.is_some()
+        || group
+            .batches
+            .iter()
+            .all(|b| messages.message_for.contains_key(&b.repo))
+    {
+        return Ok(());
+    }
+    let store = ro::open_store(config)?;
+    for batch in &group.batches {
+        if messages.message_for.contains_key(&batch.repo) {
+            continue;
+        }
+        let checkpoints = store.checkpoints(&batch.session, Some(&batch.repo))?;
+        let subject = checkpoints
+            .iter()
+            .rev()
+            .filter(|cp| cp.id <= batch.checkpoint && !cp.reason.is_own())
+            .find_map(|cp| {
+                let CheckpointReason::Manual { message } = &cp.reason else {
+                    return None;
+                };
+                let subject = message.lines().next()?.trim();
+                message::validate(subject).ok().map(|_| subject)
+            });
+        if let Some(subject) = subject {
+            messages
+                .message_for
+                .insert(batch.repo.clone(), subject.into());
+        }
+    }
+    Ok(())
 }
 
 /// Reserve the largest decimal transport ID and both negotiated envelope
@@ -135,7 +183,7 @@ pub(crate) fn execute(ctx: &Ctx, id: &str) -> Result<Envelope> {
     deliver(ctx, &plan_id(id)?, true)
 }
 
-/// A flow first pauses for a human, even when launched interactively.
+/// A flow pauses for a guarded push, even when launched interactively.
 /// A terminal resume goes through the same TTY and daemon checks as --plan.
 pub(crate) fn deliver(ctx: &Ctx, id: &PlanId, interactive: bool) -> Result<Envelope> {
     let plan = read(ctx, id)?;
