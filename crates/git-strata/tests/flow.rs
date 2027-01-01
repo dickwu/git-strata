@@ -570,6 +570,21 @@ fn transitions_are_sent_through_webhook_emit_and_overrides_only_narrow() {
             .all(|t| t["notify"] != "pending"),
         "{file}"
     );
+    // A prior daemon supports webhook.emit but rejects unknown parameters.
+    write_flow(
+        &home,
+        "old",
+        flow("old", json!({}), json!([{"name":"bad","run":"exit 2"}])),
+    );
+    let failed = home.run(&["flow", "run", "old"]);
+    let env = refused(&failed, "CheckFailed", "flow_step_failed");
+    assert_eq!(env["error"]["detail"]["exit_code"], 2);
+    let request = daemon
+        .operations()
+        .into_iter()
+        .find(|q| q["method"] == "webhook_emit" && q["params"]["event"] == "flow.failed")
+        .unwrap();
+    assert!(request["params"].get("diagnostics").is_none());
 }
 
 #[test]
@@ -2336,6 +2351,46 @@ fn strict_flow_retests_b_and_commits_the_tree_of_the_second_request() {
 }
 
 #[test]
+fn strict_candidate_drift_keeps_the_original_exit_paths_plan_and_guidance() {
+    let live = support::live::Live::new(&["tool"], &[("a.txt", b"base\n")]);
+    strict_release(&live.home);
+    script(
+        &live.home,
+        "candidate-test",
+        r#"
+echo "$STRATA_FLOW_PLAN_ID" > "$HOME/dirty-plan"
+echo generated > tsconfig.tsbuildinfo
+exit 2
+"#,
+    );
+    live.serve(|core| {
+        let session = live.new_session("B3-typecheck", "tool");
+        support::live::write(&live.ws(&session, "tool"), "a.txt", b"edited\n");
+        let r = live.run(&["flow", "run", "strict", "--session", session.as_str()]);
+        let env = refused(&r, "Busy", "flow_parked");
+        let detail = &env["error"]["detail"];
+        let dirty = fs::read_to_string(live.home.path().join("dirty-plan")).unwrap();
+        assert_eq!(detail["step_reason"], "candidate_changed", "{env:#}");
+        assert_eq!(detail["exit_code"], 2);
+        assert_eq!(
+            detail["changed_paths"],
+            json!(["src/tool/tsconfig.tsbuildinfo"])
+        );
+        assert_eq!(detail["changed_path_count"], 1);
+        assert_eq!(detail["plan_id"], dirty.trim());
+        assert_ne!(env["data"]["plan_id"], dirty.trim());
+        let message = env["error"]["message"].as_str().unwrap();
+        for text in ["tsconfig.tsbuildinfo", "exit 2", "$STRATA_FLOW_OUTPUT_DIR"] {
+            assert!(message.contains(text), "{message}");
+        }
+        let run = live_run_json(&live, env["data"]["run_id"].as_str().unwrap());
+        assert_eq!(run["steps"][0]["exit"], 2);
+        assert!(run["steps"][0]["evidence"].is_null());
+        assert!(core.store.publishes().unwrap().is_empty());
+    });
+}
+
+#[test]
 fn strict_flow_rebuilds_mutated_inputs_away_from_the_source_session() {
     let live = support::live::Live::new(&["tool"], &[("a.txt", b"base\n")]);
     strict_release(&live.home);
@@ -2595,6 +2650,13 @@ fn strict_flow_withdraws_an_approval_if_the_reviewer_changed_the_diff() {
             serde_json::from_slice(&fs::read(dir.join("manifest.json")).unwrap()).unwrap();
         let state = live_run_json(&live, env["data"]["run_id"].as_str().unwrap());
         assert_eq!(state["steps"][1]["reason"], "candidate_changed");
+        assert_eq!(env["error"]["detail"]["step"], "review");
+        assert_eq!(
+            env["error"]["detail"]["changed_paths"],
+            json!(["diff.json"])
+        );
+        assert_eq!(env["error"]["detail"]["exit_code"], 0);
+        assert_eq!(state["cursor"]["name"], "test");
         assert_eq!(manifest["reviews"][0]["status"], "pending");
         assert!(!dir.join("reviews/r1-code/verdict.json").exists());
         assert!(!dir.join("reviews/r1-code/request.json").exists());

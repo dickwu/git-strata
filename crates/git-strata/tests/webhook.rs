@@ -5,6 +5,7 @@ use std::fs::{self, OpenOptions, Permissions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -170,6 +171,78 @@ impl tracing::Subscriber for Trace {
             },
         );
     }
+}
+
+#[test]
+fn flow_stops_send_signed_diagnostics_for_the_failed_attempt_only() {
+    let (live, listener) = fixture();
+    let dir = live.home.config_dir();
+    let config = dir.join("config.toml");
+    let check = "sh typecheck.sh --token ghp_command_canary";
+    let text = fs::read_to_string(&config).unwrap().replace(
+        "[repo.tool]\n",
+        &format!("[repo.tool]\nchecks = [{check:?}]\n"),
+    );
+    fs::write(config, text).unwrap();
+    fs::create_dir_all(dir.join("flows")).unwrap();
+    let flow = |test: &str| {
+        let f = json!({"name":"diagnose", "schema_version":1, "repo":"tool",
+            "strict_publish":{"paths":{"tool":["typecheck.sh"]}, "tests":["test"]},
+            "defaults":{"error_policy":"abort"},
+            "steps":[
+                {"name":"test","run":test,"env":{"OUTPUT_NAME":"filename-canary"}},
+                {"name":"review","review_loop":{"scope":"code","max_rounds":1,
+                    "review":{"run":"{{ strata_bin }} handoff verdict --run {{ run_id }} --review 1:code --evidence {{ review.evidence }} --status approved"},
+                    "fix":{"run":"false"}}},
+                {"name":"publish","gate":"publish"}
+            ]
+        });
+        fs::write(dir.join("flows/diagnose.json"), f.to_string()).unwrap();
+    };
+    live.serve_with_background(|_| {
+        let session = live.new_session("hook-diag", "tool");
+        support::live::write(&live.ws(&session, "tool"), "typecheck.sh",
+            b"echo first-line\nprintf '%010000d' 1\necho\necho 'Authorization: Bearer auth-canary'\necho 'https://u:url-canary@host.invalid/private'\necho final-diagnostic\nexit 23\n");
+        let args = ["flow","run","diagnose","--session",session.as_str()];
+        flow("echo generated > tsconfig.tsbuildinfo; touch \"$OUTPUT_NAME\"; exit 2");
+        let parked = live.run(&args);
+        assert_eq!(parked.reason(), "flow_parked", "{parked:?}");
+        let body = receive(&listener, 200).body;
+        assert_eq!(body["schema_version"], 1);
+        assert_eq!(body["event"], "flow.parked");
+        assert_eq!(body["step_reason"], "candidate_changed", "{body:#}");
+        assert_eq!(body["exit_code"], 2);
+        assert!(body.get("signal").is_none());
+        assert_eq!(body["changed_paths"], json!(["[redacted]", "src/tool/tsconfig.tsbuildinfo"]));
+        assert_eq!(body["changed_path_count"], 2);
+        assert!(!body.to_string().contains("filename-canary"));
+        assert_eq!(body["plan_id"], parked.env()["error"]["detail"]["plan_id"]);
+        assert_ne!(body["plan_id"], parked.env()["data"]["plan_id"]);
+        assert_eq!(body["error"]["code"], "Drift");
+        assert_eq!(body["error"]["reason"], "candidate_changed");
+        assert!(body["summary"].as_str().unwrap().contains("$STRATA_FLOW_OUTPUT_DIR"));
+        let path = Path::new(body["log_path"].as_str().unwrap());
+        assert!(path.is_file() && path.ends_with("steps/01-test/run.log"));
+
+        flow("true");
+        let failed = live.run(&args);
+        assert_eq!(failed.err_code(), "CheckFailed", "{failed:?}");
+        let body = receive(&listener, 200).body;
+        assert_eq!(body["event"], "flow.failed");
+        assert_eq!(body["step_reason"], "publish_failed", "{body:#}");
+        assert_eq!(body["plan_id"], failed.env()["data"]["plan_id"]);
+        assert_eq!(body["exit_code"], 23);
+        assert_eq!(body["error"]["code"], "CheckFailed");
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(message.len() <= 1024 && message.contains("sh typecheck.sh"), "{message}");
+        assert!(message.ends_with("final-diagnostic"), "{message}");
+        let path = Path::new(body["log_path"].as_str().unwrap());
+        assert!(path.is_file() && path.ends_with("steps/03-publish/run.log"));
+        assert!(body.get("changed_paths").is_none());
+        for hidden in ["first-line", "ghp_command_canary", "auth-canary", "url-canary", KEY, TOKEN] {
+            assert!(!body.to_string().contains(hidden), "leaked {hidden}");
+        }
+    });
 }
 
 #[test]

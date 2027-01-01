@@ -343,6 +343,7 @@ pub fn commit(
 fn send(git: &Git, branch: &str, staging: &Path, url: Option<&str>) -> Result<PushOutcome> {
     match publish_chain(git, branch)? {
         Some(c) if c.state == ChainState::Leads => {}
+        Some(c) if c.state == ChainState::Equal => return Err(already_at_origin(&c)),
         c => {
             return Err(StrataError::new(
                 Code::NoCommit,
@@ -372,6 +373,16 @@ fn send(git: &Git, branch: &str, staging: &Path, url: Option<&str>) -> Result<Pu
             seams::push_timeout(git),
         ),
     }
+}
+
+/// Keep the original RPC signal for older CLIs. Only the explicit push
+/// command treats this as success. No transport ran or earned a Pushed.
+pub fn already_at_origin(chain: &PublishChain) -> StrataError {
+    StrataError::new(Code::NoCommit, "the publish chain already matches origin").with_detail(
+        json!({
+            "branch": chain.branch, "state": chain.state, "chain_top": chain.top,
+        }),
+    )
 }
 
 /// §3 `push`: the confirmation first (`NotConfirmed`, nothing started), then

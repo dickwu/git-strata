@@ -36,6 +36,7 @@ fn parked(store: &mut RunStore, clock: &TestClock, quiet: bool) -> u64 {
     let info = TransitionInfo {
         step: Some("01-build".into()),
         summary: Some("the cutoff 15:45 has passed".into()),
+        diagnostics: None,
         action: Some(ActionRequired {
             command: Some("git-strata flow resume r-abcdefgh23".into()),
             ..ActionRequired::default()
@@ -240,6 +241,7 @@ fn milestone_events_share_the_sequence() {
                 reason: None,
                 attempts: 1,
                 exit: Some(0),
+                signal: None,
                 error: None,
                 started: None,
                 ended: None,

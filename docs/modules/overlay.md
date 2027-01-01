@@ -1595,3 +1595,9 @@ time and generation count. A write followed by a restore invalidates evidence
 for that export. A second checkout of the same Git tree has its own fingerprint.
 An unstable file, special file or link that can leave the export is refused.
 The walk never follows links. Callers put build outputs outside `dir`.
+
+I retain the ordered per-path stamps in `InputManifest` and hash the same
+tuple bytes as before. I compare additions, deletions, replacements and
+metadata changes in path order. I omit ancestor directories when a child
+already explains their changed timestamps. I still report a directory that
+changed on its own. I count all changes before limiting the displayed list.

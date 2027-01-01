@@ -370,6 +370,7 @@ fn the_design_mapping_table() {
         judged(&envelope("Corrupt", Some("store"), None)),
         Judged::Corrupt(StepError {
             code: "Corrupt".into(),
+            message: crate::envelope::Message::Text("refused".into()),
             reason: Some("store".into()),
             detail: None,
         })
@@ -386,6 +387,7 @@ fn the_design_mapping_table() {
                 reason: "exit_status",
                 error: Some(StepError {
                     code: code.into(),
+                    message: crate::envelope::Message::Text("refused".into()),
                     reason: reason.map(str::to_owned),
                     detail: None,
                 })

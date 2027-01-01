@@ -136,6 +136,11 @@ the caller's permissions.
    The CLI reads the full list from the read-only store because the status
    reply lists at most 200 paths. `out/` is a separate writable directory.
    Handoff retention covers the whole run, including earlier exports.
+   I keep a private `input-stamps.json` beside `inputs/` for diagnostics
+   across restarts. I accept its path index only if its fingerprint matches
+   the recorded evidence. I always verify the live inputs independently.
+   If an older run has no index or the index is invalid, I still reject
+   drift but may have no path list for a change that predates resume.
 3. Tests and review run in `inputs/src/<repo>`. Their `repo_dir` and
    `session_dir` refer to the exported repo and its parent. `repo_main` points
    to its baseline. `STRATA_FLOW_PLAN_ID` and `STRATA_FLOW_DIFF` identify
@@ -148,6 +153,10 @@ the caller's permissions.
    exit, discards the result and invalidates previous passes. The run
    prepares a clean export and parks at test one with step reason
    `candidate_changed`. If rebuilding fails, resume tries preparation again.
+   I record the actual test or review step, its exit code or signal and
+   the original plan ID before the new candidate can replace them. I list
+   the first 20 changed paths in path order, up to 4 KiB of names, with
+   the total count. I send build outputs to `$STRATA_FLOW_OUTPUT_DIR`.
    A discarded review also withdraws its current request and verdict from
    handoff under the manifest lock. The run record remains authoritative if
    that best-effort update fails. Inspection of a partially delivered plan
@@ -185,8 +194,26 @@ verdicts remain v1. A v1 verdict cannot approve a strict review.
 
 When a publish check fails, I keep its command, exit code and bounded
 output tail in the failed step's `error.detail` and private `run.log`.
-I return them for both `park` and `abort`. I keep commands and output
-out of transition summaries and webhooks.
+I return them for both `park` and `abort`. I keep the transition summary
+free of commands and output. In the [failure webhook](../../skills/git-strata/reference.md#outbound-webhooks)
+I include a short redacted command and output tail in `error.message`.
+
+### Stopped flow diagnostics
+
+I snapshot optional `diagnostics` on the transition in `flow/run.json`
+before sending `flow.parked` or `flow.failed`. I reuse the same snapshot
+and event ID on a resend, even after the cursor or step record changes.
+I include `step_reason`, `exit_code` or `signal`, `plan_id` and a local
+`log_path` when available. For a changed export I also record
+`changed_paths` and `changed_path_count`. I keep the current plan and
+resume step separate from the failed attempt. I never attach an earlier
+attempt's exit or error to a later cutoff, lock wait or manual abort.
+
+I copy only the error code, short reason and bounded redacted message
+from a failed child. I mask rendered environment and flow variable
+values before projection. I apply the shared argument and credential
+rules before clipping. I keep the full local check detail out of the
+event, including any spawn error. I read older records without these fields.
 
 ### Inspecting a completed strict flow
 

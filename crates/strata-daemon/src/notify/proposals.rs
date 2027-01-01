@@ -176,6 +176,7 @@ fn fields(repo: &RepoName, id: u64, timestamp: SystemTime) -> EventFields {
         summary: Some(format!(
             "{repo}: dependency proposal {id} is pending approval"
         )),
+        diagnostics: None,
         proposal: None,
     }
 }

@@ -20,11 +20,13 @@ macro_rules! mark_release_binary {
 }
 
 pub mod cdhash;
+pub mod redact;
 pub mod serde_rfc3339;
 pub mod stage;
 
 mod config;
 mod error;
+mod flow;
 mod ids;
 mod mark;
 mod model;
@@ -48,6 +50,7 @@ pub use config::{
     StatusConfig, StoreArchiveConfig, StoreConfig, SyncConfig, SyncDeps, regenerable_problem,
 };
 pub use error::{Code, StrataError};
+pub use flow::{FlowDiagnostics, FlowError};
 pub use ids::{
     AgentName, BlobId, CheckpointId, CommitOid, DepsSetId, PlanId, ProposalId, RepoId, RepoName,
     RepoPath, RunId, SessionId, SnapshotId, TreeOid, ViewId, WebhookName,

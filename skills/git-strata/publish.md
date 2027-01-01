@@ -7,6 +7,12 @@ session, then use `git-strata publish` to put the selected changes on the
 publish chain. `git-strata push REPO` pushes only that chain. It cannot
 send a commit made directly on the main checkout's branch.
 
+If the chain already matches origin, I get `ok: true`, `data.status: "noop"`
+and exit 0. I check `data.warnings` on both a push and a no-op. For
+`CheckoutCommits` I report `branch`, `count` and `shas` to the human. I can
+check again with `git-strata doctor --repo REPO`. I never move those commits
+onto the chain automatically.
+
 A publish makes one commit per participating repo on its configured
 `publish.branch`, possibly combining multiple sessions. Workspaces stay in the
 checkpoint → publish workflow. Run publishing commands from outside using
@@ -149,8 +155,9 @@ make validation pass. See [errors.md](errors.md) for dependency refusals.
   REPO` is the human's step for a guarded repo).
 - `PushRefused` `push_not_sent`: an earlier run died between the commit and the
   push of `detail.repo`. The commit is only on the local chain. Do not publish the
-  change again; hand `detail.fix` (`git-strata push REPO`) to the human. If that
-  answers `NoCommit`, the commit was dropped from the chain: prepare a new plan.
+  change again. I hand `detail.fix` (`git-strata push REPO`) to the human.
+  I verify that the intended commit landed before treating a no-op as delivery.
+  If I get `NoCommit`, I inspect the chain before preparing another plan.
   `--prepare` gives this answer too, when all of the change is in such a commit
   already (`data.plan_id` is null).
 - `PushRefused` `commit_dropped`: a human took the commit of `detail.repo` off the

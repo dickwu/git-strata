@@ -561,6 +561,11 @@ fn non_tty_refused_before_prompt() {
         );
         once(&["push", "app"]).ok();
         assert_eq!(origin_main(&lv), next, "push did not move origin");
+        let equal = once(&["push", "app"]);
+        assert_eq!(equal.code, 0, "{equal:?}");
+        assert_eq!(equal.ok()["status"], "noop");
+        assert_eq!(equal.ok()["commit"], next);
+        assert_eq!(origin_main(&lv), next);
         once(&["rm", "--session", fx.s.as_str(), "--discard"]).ok();
         let rec = core.store.session(&fx.s).unwrap();
         assert!(

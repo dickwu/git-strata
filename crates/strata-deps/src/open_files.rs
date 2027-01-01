@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use strata_types::redact::{private_value, redact_argv};
 use strata_types::{Code, StrataError};
 
 use crate::Result;
@@ -440,119 +441,6 @@ fn parse_argv(buf: &[u8]) -> Option<Vec<String>> {
     }
     redact_argv(&mut argv);
     Some(argv)
-}
-
-// Userinfo, paths, queries and fragments can all contain credentials. Hide
-// the whole argument even for multiple URLs or a URL embedded in an option.
-fn private_value(arg: &str) -> bool {
-    const TOKEN_PREFIXES: &[&str] = &[
-        "ghp_",
-        "gho_",
-        "ghu_",
-        "ghs_",
-        "ghr_",
-        "github_pat_",
-        "glpat-",
-        "xoxb-",
-        "xoxp-",
-        "sk-",
-        "sk_live_",
-        "AKIA",
-        "ASIA",
-        "AIza",
-        "eyJ",
-    ];
-    arg.contains("://")
-        || arg
-            .split_once('@')
-            .is_some_and(|(user, _)| user.contains(':'))
-        || arg.contains("-----BEGIN ")
-        || arg
-            .split(|c: char| c.is_whitespace() || "=:\"',".contains(c))
-            .any(|word| TOKEN_PREFIXES.iter().any(|prefix| word.starts_with(prefix)))
-}
-
-/// Mask before serialization, including the session audit and stored notes.
-fn redact_argv(argv: &mut [String]) {
-    const CREDENTIALS: &[&str] = &[
-        "password",
-        "passwd",
-        "passphrase",
-        "token",
-        "secret",
-        "api-key",
-        "api_key",
-        "apikey",
-        "access-key",
-        "access_key",
-        "private-key",
-        "private_key",
-        "authorization",
-        "bearer",
-        "cookie",
-        "credential",
-        "proxy-user",
-    ];
-    let Some((program, args)) = argv.split_first_mut() else {
-        return;
-    };
-    let short = match program
-        .rsplit('/')
-        .next()
-        .unwrap_or_default()
-        .trim_start_matches('-')
-    {
-        "curl" => "uUbHdFx",
-        "sshpass" | "mysql" | "mysqldump" | "mariadb" => "p",
-        "docker" | "podman" => "pe",
-        "redis-cli" => "a",
-        "sh" | "bash" | "zsh" | "ksh" | "dash" | "fish" | "csh" | "tcsh" => "c",
-        _ => "",
-    };
-    let mut hide_next = false;
-    for arg in args {
-        let lower = arg.to_ascii_lowercase();
-        let option = lower
-            .trim_start_matches('-')
-            .split(['=', ':'])
-            .next()
-            .unwrap_or_default();
-        let sensitive = CREDENTIALS.iter().any(|key| lower.contains(key))
-            || (arg.starts_with('-')
-                && matches!(
-                    option,
-                    "auth"
-                        | "pass"
-                        | "pwd"
-                        | "user"
-                        | "key"
-                        | "header"
-                        | "jwt"
-                        | "env"
-                        | "setenv"
-                        | "osetenv"
-                        | "oproxycommand"
-                ));
-        // Short options may be bundled (-su) or have an attached value (-pVALUE).
-        let short_value = arg
-            .strip_prefix('-')
-            .filter(|s| !s.starts_with('-'))
-            .and_then(|s| s.split_once(|c: char| short.contains(c)))
-            .map(|(_, value)| value);
-        let inline = arg.contains(['=', ':']) || arg.contains(char::is_whitespace);
-        let hide = hide_next
-            || private_value(arg)
-            || (!arg.starts_with('-') && arg.contains('='))
-            || (sensitive && inline)
-            || short_value.is_some_and(|value| !value.is_empty());
-        // Even a hidden word may introduce another value, e.g. --auth Bearer VALUE.
-        hide_next = short_value == Some("")
-            || matches!(lower.as_str(), "basic" | "bearer")
-            || (sensitive && ((!inline && arg.starts_with('-')) || arg.ends_with(':')));
-        if hide {
-            *arg = "[redacted]".into();
-        }
-    }
 }
 
 fn argv_of(pid: i32, budget: &mut usize) -> Option<Value> {

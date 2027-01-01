@@ -330,6 +330,39 @@ fn push_reply(q: &Value) -> Value {
 }
 
 #[test]
+fn push_accepts_only_an_equal_chain_as_a_legacy_noop() {
+    let h = Home::new();
+    let repos = ["equal", "behind", "absent", "diverged", "unknown", "refused"]
+        .map(|name| RepoSpec { name, push: true, confirm: false, deploy_on_push: false });
+    h.write_config(&repos);
+    let _fake = FakeDaemon::start(&h.socket(), |q| {
+        if q["method"] == "daemon_status" {
+            return json!({"id":q["id"], "ok":true, "data":{"features":[]}});
+        }
+        let (code, state) = match q["params"]["repo"].as_str().unwrap() {
+            "equal" => ("NoCommit", "Equal"),
+            "behind" => ("NoCommit", "Behind"),
+            "absent" => ("NoCommit", "Absent"),
+            "diverged" => ("NoCommit", "Diverged"),
+            "unknown" => ("Unknown", "Equal"),
+            _ => ("PushRefused", "Equal"),
+        };
+        json!({"id":q["id"], "ok":false, "error":{
+            "code":code, "message":"nothing to push", "detail":{"branch":"main", "state":state}
+        }})
+    });
+    let same = h.run(&["push", "equal"]);
+    assert_eq!(same.code, 0, "{same:?}");
+    assert_eq!(same.ok()["status"], "noop");
+    assert_eq!(same.ok()["branch"], "main");
+    for repo in ["behind", "absent", "diverged", "unknown", "refused"] {
+        let failure = h.run(&["push", repo]);
+        assert_ne!(failure.code, 0, "{failure:?}");
+        assert_eq!(failure.env()["ok"], false);
+    }
+}
+
+#[test]
 fn push_envelope_carries_closed() {
     let h = Home::new();
     let repos = ["tool", "front", "app"].map(|name| RepoSpec { name, push: true, confirm: false, deploy_on_push: false });

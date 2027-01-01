@@ -85,6 +85,25 @@ migration or purge. The store stays at v10 and the downgrade floor stays
 at 0.3.18. After I upgrade again, a capable daemon can resume validated
 pending observations. It cannot recreate runs that were never observed.
 
+## Flow webhook diagnostics
+
+I add `diagnostics` to `webhook_emit` only for a parked or failed flow
+when that call's status probe lists `webhook.flow_diagnostics`. I omit
+the parameter for older daemons. I accept older requests without it.
+I keep webhook `schema_version: 1` because I append optional fields as
+I do for proposal lifecycle events. I preserve the base key order, types,
+event IDs, 4,095-byte cap and signing of the final bytes. I leave other
+events unchanged. I use no new method, store migration or config key.
+
+## Equal push
+
+I keep the daemon's `NoCommit` with `detail.state: "Equal"` for older
+clients. I add `detail.chain_top` to identify the compared commit.
+I recognize the original error pair from either daemon in the explicit
+`push` CLI and return `ok: true` with `data.status: "noop"`. I preserve
+all other failures and the closed `PushOutcome` values. I derive checkout
+warnings locally, using the post-replay commit when one was pushed.
+
 ## Combined publish validation
 
 `publish_prepare` accepts an optional boolean `validate_group`, default

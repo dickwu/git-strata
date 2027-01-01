@@ -269,7 +269,7 @@ A clean workspace waiting for background movement is not blocked. The block is a
 | `publish` | `{ "commits": { "<repo>": CommitOid }, "checks_ran": <u32>, "waiting": [Proposal, …], "pushes": [ { "repo", "outcome": PushOutcome } ], "already_published": [ { "repo", "publish", "commit", "push" } ], "closed": bool, "auto_close": { "closed": bool, "reasons": [], "sessions" } }`。`pushes` 只含这次真的推了的仓库。`already_published` 是重跑时之前已经落地、这次跳过的仓库（daemon.md D22，review H4）。`closed` 与 `auto_close` 与 `upstream` 一样由信封透传：`closed` 是整组的；`auto_close.sessions[<S>].closed` 说这次是否关闭了某个会话（完整落地且配置允许时为 true）。`already_published` 里有 `Refused` 推送时信封仍是 `ok: false` `PushRefused`，并带 `closed: false`；带 `stopped: "Interrupted"` 的条目（计划的那次运行在推送之前中断，见「Publish plans」）同样如此，`detail.reason` 是 `push_not_sent`；`--plan` 带 `stopped: "Dropped"` 的条目（commit 已被人从链上拿掉）也是，`detail.reason` 是 `commit_dropped`。多仓库时某个仓库失败（如 `Conflict`），前面已经提交的仓库照样写进 `data.commits` / `data.pushes`，`error.detail.repo` 是停下的那个仓库。没有检查的仓库 `checks_ran` 为 0，不是错误。冲突不是成功：整次 `ok: false`，`error.code = "Conflict"`，`detail` 用 publish 给的清单，cli 不再截断。`ok: true` 只在每个 `outcome` 都是 `Pushed`（或 `pushes` 为空）时成立，不能把 `Unknown` 藏进成功。`commit_tree` 之后推送超时：`ok: false`，`error.code = "Unknown"`，链留下，`data.pushes` 仍带那个 `PushOutcome`。远端拒绝不在这次里改写成成功：`publish.push` 为假时不推，`PushRefused` 留给之后单独的 `git-strata push`；这次若已经推了且远端拒绝，`ok: false`，`error.code = "PushRefused"`，链留下。这两种情况下停下的仓库的提交和推送结果都在 `data.commits` / `data.pushes` 里（取自 daemon 的 `detail.landed`，review M4） | — |
 | `publish --prepare` / `publish status` | daemon.md「Strict publish plans」的计划文档 | stderr 是终端时另打一份摘要 |
 | `publish --plan` | 同 `publish`，另带 `plan_id` 与 `state` | 之前已经提交的仓库在 `already_published` |
-| `push` | `PushOutcome`（`kind` + `message`）。`Refused` 不在成功里出现，publish 已把它转成 `PushRefused`。另带 `closed` 与 `auto_close`（形状同 `publish`），仅当该仓库有 done 标记的会话被判定、`disabled` 或 `extended` 时出现（push 也能关闭会话） | — |
+| `push` | 我在链与 origin 相等时返回 `{status:"noop", repo, branch, commit?}`，退出码为 0。两种成功结果都可能带 `warnings`。实际推送返回 `PushOutcome`（`kind` + `message`）。`Refused` 不在成功里出现，publish 已把它转成 `PushRefused`。另带 `closed` 与 `auto_close`（形状同 `publish`），仅当该仓库有 done 标记的会话被判定、`disabled` 或 `extended` 时出现（push 也能关闭会话） | — |
 | `assign` | `{}` | — |
 | `rm` | `RemoveReport` | `OpenFiles` 时我按 pid 读取 `error.detail.open` 中的绝对路径、`kind` 和 `ppid`。每组首条没有 `argv` 时，我看 `command`。旧 daemon 可能只返回 `pid, command, path, hold`。 |
 | `snapshot create` / `show` | `{ snapshot, warnings }`（daemon.md「Snapshots」） | 每条 `warnings` 在 stderr 写一行 |
@@ -334,7 +334,7 @@ pub enum DiffPreview {
 - `running`：daemon 是否在听 socket。没在跑时 cli 本地造这份对象，`running` 为 false，`holders` 与 `unknown_publishes` 为空数组，不假装知道锁。
 - `session`：cwd 能解析出会话才有，否则省略。daemon 回答了时，这个查找（读 config、开 store）放在另一个线程里，最多等 2 秒（`STATUS_LOOKUP_WAIT`）；超时就省略 `session`，加 `"session_lookup": "timed_out"`，信封照常 `ok`。SessionStart 钩子不会因为 store 一时读不动而卡住。daemon 没在跑时直接查。
 - `holders`：谁持着哪把 repo 写锁、从什么时候起。daemon 在跑时由 `daemon_status` 填。
-- `features`：daemon 支持的扩展（daemon.md D38，现在是 `["new.agent", "session.mark", "publish.auto_close", "session.ports", "status.upstream", "sync", "client.timeout", "old_tree.yield", "sync.cwd_guard", "deps.cwd_guard", "publish.message", "new.base", "rebase.quiet_scope", "config.reload", "daemon_status.activity", "daemon_status.volume_name", "daemon.drain", "new.fetch_skip", "envelope.client", "daemon.handover", "daemon.seal_check", "du.checkouts", "daemon.socket_activation", "daemon.hold_exit", "daemon.drain_prepare", "envelope.request_id", "gc.purge", "daemon.cdhash", "daemon_status.progress", "du.cancel", "daemon.cdhash_running", "du.measured_private", "daemon.request_stop", "webhook.emit", "flow.lock", "new.no_seed_caches", "flow.queue", "store.archive", "daemon_status.store_writer", "du.trash_on_request", "session.history", "daemon_status.stages", "snapshot", "publish.strict_plan", "session.fork", "session.compare", "session.merge", "daemon_status.catch_up", "daemon_status.webhooks", "daemon_status.runs", "gc.guarded", "publish.validate_group", "memory.read.v1", "memory.strict.v1"]`，与 `strata_daemon::FEATURES` 同序），daemon 在跑时原样透传。旧 daemon 可能没有这个键。`publish.auto_close` 表示 publish / push 的回复带 auto-close 的结果。`daemon_status.activity` 表示 daemon 的回复带下一条的状态栏字段，`daemon_status.volume_name` 表示其中的 `volume` 还带 `path`、`mount`、`name`。`daemon.drain` 表示 daemon 支持桌面应用的停机租约。
+- `features`：daemon 支持的扩展（daemon.md D38，现在是 `["new.agent", "session.mark", "publish.auto_close", "session.ports", "status.upstream", "sync", "client.timeout", "old_tree.yield", "sync.cwd_guard", "deps.cwd_guard", "publish.message", "new.base", "rebase.quiet_scope", "config.reload", "daemon_status.activity", "daemon_status.volume_name", "daemon.drain", "new.fetch_skip", "envelope.client", "daemon.handover", "daemon.seal_check", "du.checkouts", "daemon.socket_activation", "daemon.hold_exit", "daemon.drain_prepare", "envelope.request_id", "gc.purge", "daemon.cdhash", "daemon_status.progress", "du.cancel", "daemon.cdhash_running", "du.measured_private", "daemon.request_stop", "webhook.emit", "flow.lock", "new.no_seed_caches", "flow.queue", "store.archive", "daemon_status.store_writer", "du.trash_on_request", "session.history", "daemon_status.stages", "snapshot", "publish.strict_plan", "session.fork", "session.compare", "session.merge", "daemon_status.catch_up", "daemon_status.webhooks", "daemon_status.runs", "gc.guarded", "publish.validate_group", "memory.read.v1", "memory.strict.v1", "webhook.flow_diagnostics"]`，与 `strata_daemon::FEATURES` 同序），daemon 在跑时原样透传。旧 daemon 可能没有这个键。`publish.auto_close` 表示 publish / push 的回复带 auto-close 的结果。`daemon_status.activity` 表示 daemon 的回复带下一条的状态栏字段，`daemon_status.volume_name` 表示其中的 `volume` 还带 `path`、`mount`、`name`。`daemon.drain` 表示 daemon 支持桌面应用的停机租约。
 - `activity`、`busy`、`volume`、`scan`、`version`、`pid`、`started`：状态栏字段（feature `daemon_status.activity`，见 daemon.md Status bar fields），daemon 回了哪个就原样透传哪个；旧 daemon 或 daemon 没在跑时省略。`activity` 是在跑的长任务；`busy` 是请求收到的 `Busy`（`{total, recent, truncated}`，`recent` 只留最近 10 分钟）；`volume` 是数据根所在卷的 `{free, size, as_of}`（字节，还没取样成功或取样失败为 null；feature `daemon_status.volume_name` 时另带 `path`（数据根）、`mount`（挂载点）、`name`（卷名））；`scan` 是 du 扫描的计数；`version`、`pid`、`started` 是 daemon 的版本、进程号与启动时刻。
 - `draining`、`inflight`、`store_schema`：支持 `daemon.drain` 的 daemon 返回这些字段时原样透传。支持 `daemon.seal_check` 时同样透传 `seal_check`（`{idle, blockers, more}`，与封口用的是同一个判断）。支持 `daemon.drain_prepare` 时同样透传 `drain_prepare`（升级软阶段：null 或 `{expires_at}`）。租约期间被拒的写请求返回 `Busy upgrading` 且 `retry_safe: true`，CLI 按升级重试处理（与 handover 停靠相同）。Move 的 `hold` 封口生效时，stderr 提示打开 GIT STRATA 完成或取消迁移。
 - 支持 `daemon_status.store_writer` 时，CLI 原样透传 `store_writer`（`{op, since, elapsed_ms, waiting}`）：现在占着 store 写连接的操作、从什么时候起、占了多久，以及还有几个写在等。没有写在进行时前三个为 null。
@@ -1360,6 +1360,9 @@ terminal: steps get stdin `/dev/null`, so a gated command (`publish`, `push`,
   subscribe to it (after the flow's narrowing) and get no `flow.*` event of
   that transition. A failed send leaves the event `pending` in `run.json`
   for the next runner.
+  On `flow.parked` and `flow.failed` I send the transition's optional
+  `diagnostics` with [capability negotiation](../upgrade-wire.md#flow-webhook-diagnostics).
+  I keep these fields out of a companion `review.blocked` event.
 - **Outcomes.** stdout is one envelope when the runner stops; progress
   (event and step names only) goes to stderr. `data` is always
   `{run_id, state, handoff_dir, step, events}`, `events` being the events
@@ -1385,6 +1388,11 @@ terminal: steps get stdin `/dev/null`, so a gated command (`publish`, `push`,
   `error.detail`. I also report the failed step's `step_error` and
   `step_reason` on a park. I can read the check diagnostics later in
   `flow status` at `runs[].steps[].error.detail`.
+  For `candidate_changed` I report the failed command's step and plan
+  in `error.detail`. I keep `data.step` and `data.plan_id` for resuming.
+  I check `changed_paths`, `changed_path_count`, `exit_code` or `signal`
+  before I redirect generated files to `$STRATA_FLOW_OUTPUT_DIR`.
+  I can inspect the latest stop at `runs[].diagnostics` in `flow status`.
 - **`flow resume RUN_ID [--rerun STEP | --skip STEP | --abort]`**, and
   `flow run NAME --resume RUN_ID [--skip STEP]` (NAME must match:
   `InvalidInput` / `flow_mismatch`). Refusals leave the run as it is and
@@ -1580,3 +1588,20 @@ in each repo. An empty or valid repo has `passed:true` and `counts:{}`.
 I keep empty hit lists on successful searches. On an unavailable repo I
 return `CheckFailed` with `memory_query_incomplete` or `memory_lint`, safe
 partial rows and the fixed reason on that repo.
+
+## Push results and checkout commits
+
+I map only the [equal-chain reply](../upgrade-wire.md#equal-push) to a
+successful no-op. I keep the confirmation gate and never infer delivery
+from the checkout. With a guarded push I compare the chain with the
+daemon's tracking ref. Without confirmation I fetch before comparing.
+
+I report `CheckoutCommits` in `data.warnings` when the checked-out local
+branch contains commits outside the publish chain. I include `branch`,
+`count`, up to five newest full `shas` and a message. I use the commit
+reported by the push, including after a replay. For a missing or behind
+chain I compare with origin to avoid warning about commits already there.
+I skip an unavailable comparison. I never push, replay or move checkout
+commits as a result of this check. In `doctor` I report an independent
+`checkout_commits` warning with reason `outside_publish_chain`. I leave a
+diverged or rewound chain to its existing finding.

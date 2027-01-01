@@ -141,6 +141,10 @@ fn abort_runs_on_error_then_fails() {
     assert_eq!(events(&h), vec![ev("flow.failed", Some("step_failed"))]);
     let sent = &h.notifier.sent[0];
     assert_eq!(sent.step.as_deref(), Some("01-fail"));
+    let diagnostic = sent.diagnostics.as_ref().unwrap();
+    assert_eq!(diagnostic.exit_code, Some(3));
+    assert_eq!(diagnostic.step_reason.as_deref(), Some("exit_status"));
+    assert!(diagnostic.error.is_none() && diagnostic.signal.is_none());
     assert_eq!(
         sent.summary.as_deref(),
         Some("step 01-fail failed: exit_status")
@@ -706,12 +710,16 @@ fn an_unsent_event_is_sent_on_resume() {
     assert_eq!(file.state, RunState::Parked);
     assert!(h.notifier.sent.is_empty());
     assert_eq!(h.disk()["transitions"][1]["notify"], "pending");
+    let original = h.disk()["transitions"][1]["diagnostics"].clone();
+    assert_eq!(original["exit_code"], 1);
 
     h.notifier.fail = false;
     h.script("flaky", "exit 0");
     let file = h.resume(&f, Resume::default()).unwrap();
     assert_eq!(file.state, RunState::Completed);
     // The old event first, with its original ID, then the new one.
+    assert_eq!(json!(h.notifier.sent[0].diagnostics), original);
+    assert!(h.notifier.sent[1].diagnostics.is_none());
     let ids: Vec<_> = h
         .notifier
         .sent
@@ -725,6 +733,51 @@ fn an_unsent_event_is_sent_on_resume() {
             ("flow.completed", "r-abcdefgh23.4")
         ]
     );
+}
+
+#[test]
+fn failure_projection_masks_values_and_uses_only_the_selected_check_fields() {
+    for check in [false, true] {
+        let mut h = Harness::new();
+        let mut error = json!({"code":"InvalidInput", "message":"bad syntax env-canary var-canary",
+            "detail":{"reason":"bad_arg","extra":"unrelated-canary"}});
+        if check {
+            error["code"] = json!("CheckFailed");
+            error["detail"]["command"] = json!("tsc --noEmit --password cmd-canary");
+            error["detail"]["exit_code"] = json!(2);
+            error["detail"]["output_tail"] = json!(format!(
+                "token=output-canary\n{}\nlast diagnostic env-canary var-canary",
+                "🦀".repeat(800)
+            ));
+        }
+        let reply = json!({"ok":false, "data":{"private":"data-canary"}, "error":error});
+        h.script("bad", &format!("printf '%s\\n' '{reply}'; exit 1"));
+        let f = flow(
+            // A literal value can also be part of a credential label. Hiding
+            // "pass" must not expose the argument after "--password".
+            json!({"vars":{"val":"var-canary","mode":"pass"}, "env":{"TOKEN":"env-canary"}}),
+            json!([scripted("bad", json!({}))]),
+        );
+        let file = h.start(&f).unwrap();
+        let d = h.notifier.sent[0].diagnostics.as_ref().unwrap();
+        let projected = d.error.as_ref().unwrap();
+        assert_eq!(projected.reason.as_deref(), Some("bad_arg"));
+        let message = projected.message.as_deref().unwrap();
+        assert!(message.len() <= 1024);
+        if check {
+            assert!(
+                message.contains("tsc --noEmit") && message.contains("last diagnostic"),
+                "{message}"
+            );
+            assert_eq!(d.exit_code, Some(2));
+        } else {
+            assert!(message.contains("bad syntax"));
+            assert_eq!(d.exit_code, Some(1));
+        }
+        assert!(!json!(file.transitions).to_string().contains("canary"));
+        assert!(!json!(file.steps).to_string().contains("canary"));
+        assert!(!format!("{file:?}").contains("canary"));
+    }
 }
 
 #[test]
@@ -746,6 +799,15 @@ fn abort_releases_the_flow_lock_and_fails() {
         file.transitions.last().unwrap().reason,
         Some(Reason::Aborted)
     );
+    let d = h
+        .notifier
+        .sent
+        .last()
+        .unwrap()
+        .diagnostics
+        .as_ref()
+        .unwrap();
+    assert!(d.step_reason.is_none() && d.exit_code.is_none() && d.error.is_none());
     assert_eq!(h.locks.calls.last().unwrap(), "release release");
     assert_eq!(
         events(&h),
@@ -836,6 +898,7 @@ fn stale(h: &Harness, pgid: Option<i32>) {
                 reason: None,
                 attempts: 1,
                 exit: None,
+                signal: None,
                 error: None,
                 started: Some(started),
                 ended: None,

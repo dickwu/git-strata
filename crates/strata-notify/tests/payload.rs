@@ -2,7 +2,9 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 use strata_notify::{ActionRequired, Body, EventFields, VerdictBrief, build};
-use strata_types::{Code, SessionId, WEBHOOK_EVENT_TEST, WEBHOOK_EVENTS, serde_rfc3339};
+use strata_types::{
+    Code, FlowDiagnostics, FlowError, SessionId, WEBHOOK_EVENT_TEST, WEBHOOK_EVENTS, serde_rfc3339,
+};
 
 fn example() -> EventFields {
     EventFields {
@@ -25,6 +27,7 @@ fn example() -> EventFields {
         verdict: None,
         handoff_manifest: Some("/Users/dev/.strata/handoff/r-k3q7xm2abc/manifest.json".into()),
         summary: Some("hub: dependency proposal 612 is pending approval".into()),
+        diagnostics: None,
         proposal: None,
     }
 }
@@ -62,6 +65,115 @@ fn design_example_is_byte_exact() {
 }
 
 #[test]
+fn failure_diagnostics_are_optional_redacted_and_limited_to_stop_events() {
+    let mut fields = example();
+    let old = build(&fields).unwrap().json;
+    fields.diagnostics = Some(FlowDiagnostics {
+        step_reason: Some("exit_status".into()),
+        signal: Some(15),
+        log_path: Some("/unrelated/run.log".into()),
+        error: Some(FlowError {
+            code: "InvalidInput".into(),
+            reason: Some("invalid_value".into()),
+            message: Some(
+                concat!(
+                    "\x1b[31mBad input\x1b[0m\n--password 'two words'\n",
+                    "https://user:fake@host/private\nAuthorization: Bearer hidden\n",
+                    "ghp_private\n--auth=named-canary\n[ghp_in_brackets]\n",
+                    "curl -u account:example-value\nAfter error"
+                )
+                .into(),
+            ),
+        }),
+        ..Default::default()
+    });
+    assert_eq!(build(&fields).unwrap().json, old);
+    for event in ["flow.parked", "flow.failed"] {
+        fields.event = event.into();
+        let body = build(&fields).unwrap();
+        let v = checked(&body);
+        assert_eq!(v["schema_version"], 1);
+        assert_eq!(v["signal"], 15);
+        assert_eq!(v["step_reason"], "exit_status");
+        assert_eq!(v["error"]["reason"], "invalid_value");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("Bad input")
+        );
+        for hidden in [
+            "two",
+            "words",
+            "fake",
+            "hidden",
+            "private",
+            "unrelated",
+            "named-canary",
+            "in_brackets",
+            "example-value",
+            "\\u001b",
+        ] {
+            assert!(!body.json.contains(hidden), "{hidden}: {}", body.json);
+        }
+        for key in [
+            "log_path",
+            "exit_code",
+            "plan_id",
+            "changed_paths",
+            "diagnostics",
+        ] {
+            assert!(v.get(key).is_none(), "{v}");
+        }
+        assert_eq!(body.clipped, ["log_path"]);
+    }
+}
+
+#[test]
+fn failure_paths_and_messages_fit_even_after_json_escaping() {
+    let mut fields = large(450);
+    fields.event = "flow.parked".into();
+    fields.diagnostics = Some(FlowDiagnostics {
+        step_reason: Some("candidate_changed".into()),
+        exit_code: Some(2),
+        plan_id: Some("plan-abcdefgh".to_owned().try_into().unwrap()),
+        changed_paths: (0..35)
+            .map(|n| format!("{n}-{}", "🦀\\\"".repeat(100)))
+            .collect(),
+        changed_path_count: Some(35),
+        error: Some(FlowError {
+            code: "Drift".into(),
+            reason: Some("candidate_changed".into()),
+            message: Some("文\\\"".repeat(500)),
+        }),
+        ..Default::default()
+    });
+    let body = build(&fields).unwrap();
+    let v = checked(&body);
+    assert_eq!(v["changed_path_count"], 35);
+    assert_eq!(v["step_reason"], "candidate_changed");
+    assert_eq!(v["exit_code"], 2);
+    assert_eq!(v["plan_id"], "plan-abcdefgh");
+    assert!(v["error"]["message"].as_str().unwrap().len() <= 1024);
+    for key in ["changed_paths", "error.message"] {
+        assert_eq!(body.clipped.iter().filter(|&&k| k == key).count(), 1);
+    }
+    assert_eq!(build(&fields).unwrap().json, body.json);
+    let mut normal = example();
+    normal.event = "flow.failed".into();
+    normal.diagnostics = Some(FlowDiagnostics {
+        changed_paths: (0..25).map(|n| format!("src/tool/{n}")).collect(),
+        changed_path_count: Some(25),
+        ..Default::default()
+    });
+    let body = build(&normal).unwrap();
+    let v = checked(&body);
+    assert_eq!(v["changed_paths"].as_array().unwrap().len(), 20);
+    assert_eq!(v["changed_paths"][19], "src/tool/19");
+    assert_eq!(body.clipped, ["changed_paths"]);
+}
+
+#[test]
 fn absent_fields_stay_null_including_for_test_events() {
     let fields = EventFields {
         event: WEBHOOK_EVENT_TEST.into(),
@@ -78,6 +190,7 @@ fn absent_fields_stay_null_including_for_test_events() {
         verdict: None,
         handoff_manifest: None,
         summary: None,
+        diagnostics: None,
         proposal: None,
     };
     let body = build(&fields).unwrap();

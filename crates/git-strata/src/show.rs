@@ -1,13 +1,48 @@
 //! What a human sees on stderr before a confirmation (cli.md §5): the
 //! commits a push publishes, the proposal an approval moves sessions to.
 
-use serde_json::Value;
-use strata_deps::{Proposal, publish_chain};
+use serde_json::{Value, json};
+use strata_deps::{ChainState, Proposal, PublishChain, publish_chain};
 use strata_gitio::Git;
 use strata_types::{CommitOid, RepoConfig, RepoName};
 
 /// How many commits are listed before "… and more".
 pub const SHOW_COMMITS: usize = 500;
+
+/// Before the first publish or after origin advanced past the chain, avoid
+/// flagging commits already at origin. A disputed history needs its own check.
+pub(crate) fn checkout_base(chain: &PublishChain) -> Option<&CommitOid> {
+    match chain.state {
+        ChainState::Leads | ChainState::Equal => chain.top.as_ref(),
+        ChainState::Absent | ChainState::Behind => Some(&chain.origin),
+        ChainState::Diverged | ChainState::Rewound => None,
+    }
+}
+
+/// Compare with the actual post-replay tip. Omit an unavailable diagnostic
+/// without changing the push outcome.
+pub(crate) fn checkout_warning(git: &Git, top: &CommitOid) -> Option<Value> {
+    let (branch, local) = git.checkout_branch().ok()??;
+    if local == *top {
+        return None;
+    }
+    let count = git.count_between(top, &local, i32::MAX as u32).ok()?;
+    if count == 0 {
+        return None;
+    }
+    let shas: Vec<_> = git
+        .history_between(top, &local, 5)
+        .ok()?
+        .into_iter()
+        .map(|c| c.oid)
+        .collect();
+    let noun = if count == 1 { "commit" } else { "commits" };
+    let first = shas.iter().map(|c| &c.as_str()[..12]).collect::<Vec<_>>().join(", ");
+    Some(json!({
+        "kind": "CheckoutCommits", "branch": branch, "count": count, "shas": shas,
+        "message": format!("The main checkout branch {branch} has {count} {noun} outside the publish chain ({first}). git-strata pushes only the publish chain."),
+    }))
+}
 
 /// The commits `origin..top` of `repo`'s publish chain, one per line.
 /// Returns the chain top shown (`None`: no local chain, or unreadable);
@@ -32,6 +67,10 @@ pub fn push_plan(repo: &RepoName, rc: &RepoConfig, why: &str) -> Option<CommitOi
         Ok(Some(ch)) => match &ch.top {
             Some(top) => {
                 eprintln!("  origin {} .. chain top {} ({:?})", ch.origin, top, ch.state);
+                if ch.state == ChainState::Equal {
+                    eprintln!("  already at origin, no push needed");
+                    return Some(top.clone());
+                }
                 match git.commits_between(&ch.origin, top, SHOW_COMMITS) {
                     Ok((v, more)) => {
                         if v.is_empty() {

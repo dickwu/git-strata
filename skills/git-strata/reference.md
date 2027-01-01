@@ -83,7 +83,7 @@ not your shell. Never embed credentials in config, arguments or event text.
 | `publish --prepare` | `--from`, `-m`, `--message-for`, optional `--validate-group` | no | no | With the flag, also returns [group validation](#group-validation). The plan includes `{plan_id,state,created,expires,validity:{ok,problems}\|null,repos:[{repo,batches:[{session,checkpoint,paths,head,base,files,files_total}],target:{branch,base,base_tree,origin},tree,diff:[{path,old,new}],diff_total,message:{text,source},rules,checks:{commands,siblings},confirm,execution:{state,publish,commit,push,attempts,steps:{commit,ref,push,rebase,auto_close}\|null,stopped,claimed,updated}}],landed:[{repo,session,checkpoint,path,publish,commit,push}]}`. Lists stop at 200 entries; the totals are exact. An entry of `landed` also has `stopped:"Interrupted"` when its commit was never sent, `stopped:"Dropped"` when a human took it off the chain since, and `landed_later:true` when a push after the plan was made brought it to origin. `plan_id` is null when everything had landed; if the push of such a commit was refused or never sent, the answer is `PushRefused` (`push_not_sent` when never sent) with this `data`. See [publish.md](publish.md#reviewed-publishes-plans) |
 | `publish --plan <ID>` | none | when a repo that was not started yet pushes and needs confirmation, in every run | no | As `publish`, with `plan_id` and `state`, also when the run stopped half way |
 | `publish status <ID>` | — | no | no | As `publish --prepare`. `state`: `not_started`, `running`, `partial`, `done` or `unknown`. `execution.state`: `not_started`, `running`, `committed` (the repo does not push), `committed_not_pushed`, `pushed`, `rejected` (committed, the remote refused) or `unknown`. `execution.stopped` `Dropped`: a human took that commit off the chain, so there is nothing to push. Each of `execution.steps`: `not_requested`, `not_started`, `running`, `done`, `rejected`, `waiting` or `unknown` |
-| `push <REPO>` | — | when the repo needs confirmation | no | `PushOutcome` `{kind,message}`; also `closed` and `auto_close` when a done-marked session of the repo has an entry (a push can close it, SKILL.md step 8); for a repo without confirmation also `commit`, `replayed` (`{from,to,onto,commits,checks_ran}` or null), `rebases`, `warnings`: it fetches and replays a diverged chain onto origin first (`Conflict` `replay_conflict` / `CheckFailed` / `replay_deps_unsealed`: nothing written or pushed) |
+| `push <REPO>` | — | when the repo needs confirmation | no | I get `{kind:"Pushed",commit}` after delivery or `{status:"noop",repo,branch,commit?}` on `Equal`. I check `warnings` on either result. I describe replay and auto-close under [Behaviour notes](#behaviour-notes). |
 | `assign` | `--file <PATH> --session <S>` (both required) | no | no | `{}` |
 | `mark` | `--session <S>` (required), `done [--note TEXT]` or `active`, `[--agent NAME]` | no | no | `{session, mark}`; asks nothing, and a done session can be auto-closed later (`git-strata mark --help`); requires `session.mark`; note 1–2000 UTF-8 bytes, tab/newline allowed; active clears metadata |
 | `rm` | `--session <S>` (required), `--discard` | `--discard`: yes + confirm | no | `RemoveReport` (`data.regenerable`: paths kept under the pinned `rm.regenerable`); A full publish closes the session; run this when `data.auto_close` says it is yours. `Dirty`: mark done and report unpublished work; nothing removed, `detail.repos` / `untracked_repos` / `unresolved`; `Dirty` `changed_during_remove`: retry. `data.base_rev_unreferenced:[{kind,repo,oid}]`: no ref contains the local commit the session was based on any more; `data.base_rev_snapshot_only:[{kind,repo,oid,snapshots:[{snapshot,state,expires?}]}]`: only [snapshots](#snapshots) still keep it. Tell the human about either |
@@ -517,6 +517,26 @@ the daemon finishes what a partial `deps approve` left Pending, only
 lifecycle scan records existing Applied and Superseded proposals without
 sending, so upgrading or subscribing later never replays history. Their bodies
 add `proposal_id`, `repo`, `state`, `mode` and `origin_session`.
+
+For runner events `flow.parked` and `flow.failed` I keep the v1 body and
+read these optional top-level fields when the daemon advertises
+`webhook.flow_diagnostics`. I use `reason` for the run and `step_reason`
+for the attempt (for example `candidate_changed`, `exit_status` or
+`publish_failed`).
+
+- I check `exit_code` or `signal` and `plan_id` for the failed attempt.
+  I can open `log_path` locally when the step has a regular
+  `<handoff_dir>/steps/NN-name/run.log`. I never send that file.
+- I use `changed_paths` for up to 20 names relative to the candidate's
+  `inputs/` and `changed_path_count` for the total.
+- I read `error.code`, `error.reason` and `error.message` when a structured
+  error exists. I limit the redacted message to 1,024 bytes. For
+  `CheckFailed` I include up to 384 bytes of the check command and the
+  last 512 bytes of redacted output in that message.
+- I check `truncated` for fields shortened or dropped to fit 4,095 bytes.
+  I keep secrets out of commands and output because redaction can miss
+  unlabelled values. I send the original event shape to older daemons.
+
 Use the same `--event-id` (8–64 `[A-Za-z0-9._-]` characters) for the same event;
 the daemon deduplicates per hook for up to 24 h. Otherwise it generates `evt-`
 plus 26 random base32 characters.
@@ -608,10 +628,11 @@ The daemon must support `publish.strict_plan`. Dry runs make no plan.
   subject for this session and repo, then `strata publish ID (REPO)`.
   I use plain text and keep secrets out of messages. The plan pins the
   rendered text before tests start.
-- Run tests and review in the directory provided. Keep build outputs under
-  `$STRATA_FLOW_OUTPUT_DIR`. Changing an input discards the result and
-  parks the run for retesting. Use `{{ review.diff }}` and the baseline
-  repos under `{{ review.base }}` to compare the exact candidate. Pass the
+- I run tests and review in the supplied directory. I keep build outputs
+  under `$STRATA_FLOW_OUTPUT_DIR`. If a step changes inputs, I check the
+  failed step and its diagnostics in `error.detail` or `flow status` under
+  `runs[].diagnostics`. I use `{{ review.diff }}` and the baseline repos
+  under `{{ review.base }}` to compare the exact candidate. I pass the
   original evidence token as described under [Handoffs](#handoffs).
 - Fix in the source session only when the loop calls `fix`. The runner
   takes fresh checkpoints and repeats all required tests before review.
@@ -685,6 +706,16 @@ The daemon must support `publish.strict_plan`. Dry runs make no plan.
   parked. Repeating it is safe. Cancel only your own runs, or when asked.
 
 ## Behaviour notes
+
+On `push REPO` I get a successful no-op with exit 0 only if the chain
+already equals origin. I still follow the confirmation rules. On delivery
+I check `closed` and `auto_close` for any done-marked sessions judged.
+Without confirmation I also get `replayed` (`{from,to,onto,commits,checks_ran}`
+or null) and `rebases`. I handle `replay_conflict`, `CheckFailed` or
+`replay_deps_unsealed` before a replay can push anything.
+I check `data.warnings[]` for `kind: "CheckoutCommits"`. I report its local
+`branch`, `count`, up to five newest `shas` and `message`. Only the publish
+chain goes to origin. A warning leaves the exit status unchanged.
 
 - In `upstream.repos.R`, optional `shared_paths` lists files changed on
   both sides. `overlap_paths` names confirmed text overlaps. Each list
@@ -783,6 +814,7 @@ is listed, the worst first, at most 20 (`omitted` counts the rest).
 | | `memory` | I check only the requested repo or tracked repos of a named active session. I leave `memory_cleanup`, `memory_identity`, `memory_manifest` and `memory_read_limit` for owner inspection. A missing edition on first use passes as `empty`. |
 | | `fetch` | `fetch_failed`, `no_tracking_ref` |
 | | `chain` | `unpushed`, `chain_diverged`, `chain_rewound`, `no_tracking_ref` |
+| | `checkout_commits` | For `outside_publish_chain` I report `evidence.branch`, `count` and `shas` to the human. |
 | `session:S` | `state` | `create_interrupted`, `rm_interrupted`, `state_unknown` |
 | | `leftovers` | `add_leftover`: what a failed `add` left |
 | `workspace:S/R` | `files` | `workspace_missing`, `git_file_missing`, `shadow_missing`, `shadow_invalid`, `move_failed` |

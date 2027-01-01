@@ -1086,6 +1086,11 @@ pub(crate) fn push_replaying(
     let mut plan = None;
     let mut supplies = Vec::new();
     let tip = match &chain {
+        Some(ch) if ch.state == ChainState::Equal => {
+            let mut e = strata_publish::push::already_at_origin(ch);
+            e.detail.as_mut().unwrap()["repo"] = json!(repo);
+            return Err(e);
+        }
         Some(ch) if ch.state == ChainState::Leads && ch.top.is_some() => {
             ch.top.clone().expect("leads has a top")
         }

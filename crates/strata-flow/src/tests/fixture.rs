@@ -176,6 +176,7 @@ pub(super) struct Sent {
     pub(super) gate: Option<String>,
     pub(super) command: Option<String>,
     pub(super) summary: Option<String>,
+    pub(super) diagnostics: Option<strata_types::FlowDiagnostics>,
     pub(super) also: Option<String>,
 }
 
@@ -222,6 +223,7 @@ impl Notifier for Recorder {
             gate: action.and_then(|a| a.gate.clone()),
             command: action.and_then(|a| a.command.clone()),
             summary: notice.summary.map(str::to_owned),
+            diagnostics: notice.diagnostics.cloned(),
             also: notice.also.map(str::to_owned),
         });
         Ok(())
@@ -430,7 +432,11 @@ impl Host for FakeHost {
                 || tree(&value) != v.tree
                 || inputs(&value) != version.inputs
             {
-                return Err(StrataError::new(Code::Drift, "candidate changed"));
+                return Err(
+                    StrataError::new(Code::Drift, "candidate changed").with_detail(
+                        json!({"reason":"candidate_changed", "path":format!("src/{repo}/file")}),
+                    ),
+                );
             }
         }
         Ok(())

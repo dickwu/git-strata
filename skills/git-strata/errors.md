@@ -119,7 +119,7 @@ completed copies and `error.detail.backups` for saved originals before retrying.
 | `InvalidInput` (`resolved_unchanged`, `resolved_unrelated`, `resolved_overlap_changed`) | Use the saved report: edit the conflict, select a reported path, or undo edits that expanded its overlap. `--keep` explicitly accepts unchanged bytes. |
 | `Conflict` (`merge_conflicts`) from `merge` | Both sessions changed what `detail.repos.<repo>.conflicts` names. Nothing was merged in any repo. Make each file the same in both sessions, or undo it in one, and merge again ([how](reference.md#merge-a-fork)). |
 | `Conflict` (`assigned`) | The path is assigned to another session; only that session may publish it. Do not retry from yours. |
-| `NoCommit` | Nothing new to commit or push. Not a failure to fix. But if an entry of `detail.already_published` has `stopped: "Interrupted"`, that commit was never sent: hand `git-strata push REPO` to the human. |
+| `NoCommit` | For `push REPO` I get exit 0 and `data.status: "noop"` only for `Equal`. I inspect the chain for other states, including `Absent` and `Behind`, which still exit 1. I check `data.warnings` for `CheckoutCommits` even on success. If a publish entry in `detail.already_published` has `stopped: "Interrupted"`, I hand `git-strata push REPO` to the human. |
 | `Conflict` `replay_conflict` (from `push`) | Origin moved and `detail.commit` of the unpushed chain does not apply onto `detail.origin`. Nothing was written or pushed. Fix the conflicting change in a session and publish, or hand `git-strata chain --repo R ...` to the human. Do not retry the push unchanged. |
 | `NoMatch` | A `--from` path is not in the session's checkpoint; checkpoint first. |
 | `Dirty` | `rm` without `--discard` on unpublished work (`detail.repos`; edited untracked siblings in `detail.untracked_repos`). Mark done and tell the human what is unpublished; never run `rm --discard` or seek a bypass. |
@@ -235,6 +235,7 @@ fixes to the owner. For `emit`, inspect `data.deliveries` even on success:
 | `NoSuchPath` or `InvalidInput` / `handoff_run`, `handoff_io` | Check the ID from `handoff init`. The run and manifest must exist and must not be symlinks. Never create them by hand. |
 | `InvalidInput` / `handoff_schema`; `TooLarge` / `handoff_size` | Report a malformed, mismatched or oversized manifest to the owner. See [handoff errors](#handoffs). |
 | `InvalidInput` / `webhook_manifest_path` | The daemon rejected the path. Ask the owner to check that the CLI and daemon use the same data root. |
+| `InvalidInput` / `webhook_diagnostics` | I check the error code and the short snake_case reason fields in the flow's notification. |
 | `NoSuchPath` or `InvalidInput` / `webhook_summary_file`, `webhook_verdict_file` | Supply a readable regular file, not a symlink. Use UTF-8 and finish writing before calling. |
 | `TooLarge` / `webhook_summary_size`, `verdict_size` | Shorten the file to at most 64 KiB for a summary or 2048 bytes for a verdict. No partial file was sent. |
 | `InvalidInput` / `verdict_schema`; `Unsupported` / `handoff_schema` | Check that the v1 verdict or v2 review agrees with `--run`. Use a matching CLI for a newer schema and preserve the original files. |
@@ -266,8 +267,12 @@ needs confirmation if the repo is guarded.
 If a publish check parks or fails the run, I read `detail.command`,
 `detail.exit_code` and `detail.output_tail`. I can also find them in
 `flow status RUN_ID` under `runs[].steps[].error.detail`. I keep the output
-private. For `candidate_changed`, I redirect builds to
-`$STRATA_FLOW_OUTPUT_DIR` and resume from the first test. For `plan_invalid`
+private. I expect a short redacted excerpt in configured failure webhooks.
+For `detail.step_reason: "candidate_changed"`, I inspect `detail.step`,
+`changed_paths` (up to 20), `changed_path_count` and `exit_code` or `signal`.
+I use `detail.plan_id` for the discarded plan and `data.plan_id` for the
+replacement, if ready. I redirect builds to `$STRATA_FLOW_OUTPUT_DIR`
+and resume from the first test. For `plan_invalid`
 or an uncertain result, I inspect `git-strata publish status PLAN_ID` before
 any retry. A changed plan needs fresh tests and review. For `Corrupt` /
 `flow_state`, I preserve the evidence and tell the owner.

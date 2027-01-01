@@ -663,6 +663,30 @@ fn strict_old_verdict_cannot_auto_pass_even_when_the_slot_matches() {
 }
 
 #[test]
+fn strict_dirty_step_keeps_the_signal_even_after_rewind() {
+    let mut h = Harness::new();
+    let mut f = strict_flow(&h);
+    f.steps[1].run = Some("echo changed > file; kill -TERM $$".into());
+    let file = h.start_with(&f, with_session()).unwrap();
+    assert_eq!(file.state, RunState::Parked);
+    assert_eq!(file.cursor.name, "unit");
+    let run = read_json(&h.context.layout.run_json());
+    assert_eq!(run["steps"][1]["reason"], "candidate_changed");
+    assert!(run["steps"][1]["exit"].is_null());
+    assert_eq!(run["steps"][1]["signal"], libc::SIGTERM);
+    let last = run["transitions"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["step"], "02-suite");
+    assert!(last["summary"].as_str().unwrap().contains("signal 15"));
+    assert!(
+        last["summary"]
+            .as_str()
+            .unwrap()
+            .contains("$STRATA_FLOW_OUTPUT_DIR")
+    );
+    assert!(h.host.published.is_empty());
+}
+
+#[test]
 fn strict_input_writes_discard_test_and_review_results_and_rebuild() {
     for flag in ["mutate", "mutate-review"] {
         let mut h = Harness::new();
@@ -960,6 +984,11 @@ fn strict_incomplete_delivery_never_prepares_a_replacement_after_input_loss() {
     assert_eq!(stopped.state, RunState::Parked);
     assert_eq!(stopped.evidence.as_ref(), Some(&e));
     assert_eq!(stopped.cursor.name, "publish");
+    let notice = h.notifier.sent.last().unwrap();
+    let d = notice.diagnostics.as_ref().unwrap();
+    assert_eq!(d.changed_paths, ["src/hub/file"]);
+    assert_eq!(d.plan_id.as_ref(), Some(&e.version.plan_id));
+    assert!(notice.summary.as_deref().unwrap().contains("src/hub/file"));
     assert_eq!(h.host.plans.len(), 1);
     assert!(h.host.published.is_empty());
 }

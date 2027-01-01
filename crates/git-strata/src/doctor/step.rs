@@ -113,6 +113,7 @@ steps! {
     TestFetch,
     /// strata never fetched the branch.
     FirstFetch,
+    CheckoutCommits,
     Push,
     /// Push a chain origin moved past, where no confirmation is needed.
     PushReplay,
@@ -310,6 +311,11 @@ impl Step {
                 Human,
                 None,
                 "strata has not fetched this branch: the next publish of the repo does, and for main also the next new",
+            ),
+            Step::CheckoutCommits => (
+                Human,
+                None,
+                "inspect the checkout commits in evidence.shas. git-strata pushes only the publish chain",
             ),
             Step::Push => (
                 Human,

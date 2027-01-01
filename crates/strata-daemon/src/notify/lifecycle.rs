@@ -314,6 +314,7 @@ fn fields(event: &str, row: &ProposalRecord, mode: &str, timestamp: SystemTime) 
         verdict: None,
         handoff_manifest: None,
         summary: Some(summary),
+        diagnostics: None,
         proposal: Some(ProposalNotice {
             proposal_id: id,
             repo: repo.into(),

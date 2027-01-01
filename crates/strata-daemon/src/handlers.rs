@@ -3234,7 +3234,8 @@ impl<'d, 'a> Server<'d, 'a> {
             if let Some(t) = &token {
                 recheck(t, &action)?;
             }
-            let tip = strata_deps::publish_chain(git, &branch)?.and_then(|c| c.top);
+            let chain = strata_deps::publish_chain(git, &branch)?;
+            let tip = chain.as_ref().and_then(|c| c.top.clone());
             if token.is_some() && tip != before {
                 return Err(StrataError::new(
                     Code::NotConfirmed,
@@ -3263,6 +3264,10 @@ impl<'d, 'a> Server<'d, 'a> {
             let dest = resolve::push_dest(git);
             if token.is_some() {
                 resolve::check_approved_url(&url, dest.as_ref())?;
+            }
+            if let Some(chain) = chain.filter(|c| c.state == strata_deps::ChainState::Equal) {
+                core.reconcile_unknown_from_tracking_locked(git, repo, &branch);
+                return Err(strata_publish::push::already_at_origin(&chain));
             }
             let r = resolve::with_staging(
                 core,

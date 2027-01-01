@@ -35,7 +35,7 @@ use strata_types::{
 };
 
 use crate::cutoff::{Clock, Cutoff, CutoffCheck, check_cutoff, step_cutoff};
-use crate::envelope::{HumanGate, Judged, StepError, judge, parse_envelope};
+use crate::envelope::{HumanGate, Judged, StepError, judge, step_envelope};
 use crate::exec::{self, After, Interrupt, Limits, Outcome, Program, RunLog, Spec};
 use crate::run::{
     ActionRequired, Cursor, LockRecord, LockScope, LockState, Notifier, Phase, Queue, RunFile,
@@ -914,7 +914,7 @@ impl<'r, 'a> Runner<'r, 'a> {
             record.attempts = attempt;
             record.started.get_or_insert(started);
             record.reason = None;
-            record.exit = None;
+            record.set_exit(None);
             record.error = None;
             record.ended = None;
             if let Some((lock, lease_id)) = step_lock {
@@ -964,7 +964,7 @@ impl<'r, 'a> Runner<'r, 'a> {
         }
 
         let protected = strict::protected(self.flow, index);
-        let envelope = parse_envelope(&outcome.stdout_tail);
+        let envelope = step_envelope(&outcome.stdout_tail, &prepared.spec.env);
         let judged = judge(
             &outcome,
             envelope.as_ref(),
@@ -972,7 +972,8 @@ impl<'r, 'a> Runner<'r, 'a> {
             self.after_human && !protected,
         );
         if protected
-            && let Some(result) = self.check_command_inputs(index, attempt, &outcome, &judged)?
+            && let Some(result) =
+                self.check_command_inputs(index, attempt, &outcome, &judged, &prepared.spec.env)?
         {
             return Ok(result);
         }
@@ -980,7 +981,6 @@ impl<'r, 'a> Runner<'r, 'a> {
         match judged {
             Judged::Interrupted => {
                 let unknown = outcome.pgid.is_some();
-                let exit = exit_code(&outcome);
                 self.park(Reason::Interrupted, Some(index), |file| {
                     file.cursor.phase = if unknown {
                         Phase::Running
@@ -988,7 +988,7 @@ impl<'r, 'a> Runner<'r, 'a> {
                         Phase::Pending
                     };
                     let record = record_mut(file, index, &step.name);
-                    record.exit = exit;
+                    record.set_exit(outcome.exit);
                     record.reason = Some("interrupted".into());
                 })?;
                 Ok(Attempted::Settled)
@@ -1004,7 +1004,7 @@ impl<'r, 'a> Runner<'r, 'a> {
                     reason: "plan_changed",
                     error: None,
                 };
-                self.record_failure(index, attempt, &failure, exit_code(&outcome))?;
+                self.record_failure(index, attempt, &failure, outcome.exit)?;
                 Ok(Attempted::Again)
             }
             Judged::PlanChanged => {
@@ -1025,13 +1025,12 @@ impl<'r, 'a> Runner<'r, 'a> {
                     dir_label(index, &step.name),
                     error.code
                 );
-                let exit = exit_code(&outcome);
                 self.fail(Reason::CorruptState, Some(index), summary, |file| {
                     file.cursor.phase = Phase::Pending;
                     file.cursor.pgid = None;
                     let record = record_mut(file, index, &step.name);
                     record.status = StepStatus::Failed;
-                    record.exit = exit;
+                    record.set_exit(outcome.exit);
                     record.error = Some(error);
                     record.reason = Some("corrupt".into());
                 })?;
@@ -1039,7 +1038,7 @@ impl<'r, 'a> Runner<'r, 'a> {
             }
             Judged::Failed { reason, error } => {
                 let failure = StepFailure { reason, error };
-                self.record_failure(index, attempt, &failure, exit_code(&outcome))?;
+                self.record_failure(index, attempt, &failure, outcome.exit)?;
                 Ok(Attempted::Failed(failure))
             }
             Judged::Exited { no_commit } => self.exited(
@@ -1073,7 +1072,7 @@ impl<'r, 'a> Runner<'r, 'a> {
                         reason: "verdict_failed",
                         error: None,
                     };
-                    self.record_failure(index, attempt, &failure, exit)?;
+                    self.record_failure(index, attempt, &failure, outcome.exit)?;
                     return Ok(Attempted::Failed(failure));
                 }
                 StepVerdictStatus::Blocked => {
@@ -1122,7 +1121,7 @@ impl<'r, 'a> Runner<'r, 'a> {
                     reason: "verdict_invalid",
                     error: None,
                 };
-                self.record_failure(index, attempt, &failure, exit)?;
+                self.record_failure(index, attempt, &failure, outcome.exit)?;
                 return Ok(Attempted::Failed(failure));
             }
         }
@@ -1166,12 +1165,12 @@ impl<'r, 'a> Runner<'r, 'a> {
                     })?;
                     return Ok(Attempted::Settled);
                 }
-                Ok(After::Failed { .. }) => {
+                Ok(After::Failed { outcome, .. }) => {
                     let failure = StepFailure {
                         reason: "capture_after_failed",
                         error: None,
                     };
-                    self.record_failure(index, attempt, &failure, exit)?;
+                    self.record_failure(index, attempt, &failure, outcome.exit)?;
                     return Ok(Attempted::Failed(failure));
                 }
                 Err(e) => {
@@ -1179,7 +1178,7 @@ impl<'r, 'a> Runner<'r, 'a> {
                         reason: "render_failed",
                         error: Some(StepError::of_error(&e)),
                     };
-                    self.record_failure(index, attempt, &failure, exit)?;
+                    self.record_failure(index, attempt, &failure, outcome.exit)?;
                     return Ok(Attempted::Failed(failure));
                 }
             }
@@ -1219,7 +1218,7 @@ impl<'r, 'a> Runner<'r, 'a> {
         index: u8,
         attempt: u32,
         failure: &StepFailure,
-        exit: Option<i32>,
+        exit: Option<exec::Exit>,
     ) -> Result<()> {
         let ended = timestamp(self.engine.clock.now());
         let name = self.flow.steps[usize::from(index) - 1].name.clone();
@@ -1234,7 +1233,7 @@ impl<'r, 'a> Runner<'r, 'a> {
             record.attempts = record.attempts.max(attempt);
             record.reason = Some(failure.reason.into());
             record.error = failure.error;
-            record.exit = exit;
+            record.set_exit(exit);
             record.ended = Some(ended);
         })
     }
@@ -1250,24 +1249,28 @@ impl<'r, 'a> Runner<'r, 'a> {
             ErrorPolicy::Park => FailureAction::Park,
             ErrorPolicy::Retry => step.retry_then.unwrap_or(defaults.retry_then),
         };
-        let summary = failure_summary(index, &step.name, &failure);
-        let failed = |file: &mut RunFile| {
-            record_mut(file, index, &step.name).status = StepStatus::Failed;
-        };
-        match action {
-            FailureAction::Abort => self.fail(Reason::StepFailed, Some(index), summary, failed),
-            FailureAction::Park => {
-                let info = self.stop_info(Some(index), summary, self.resume_action());
-                self.stop(
-                    RunState::Parked,
-                    Some(Reason::StepFailed),
-                    false,
-                    info,
-                    None,
-                    failed,
-                )
-            }
+        let mut info = self.stop_info(
+            Some(index),
+            failure_summary(index, &step.name, &failure),
+            self.resume_action(),
+        );
+        if let Some(crate::envelope::Message::Candidate(d)) = failure.error.map(|e| e.message) {
+            info.summary = Some(format!(
+                "{} Inspect the existing publish plan before retrying.",
+                strict::change_summary(&d, None)
+            ));
+            info.diagnostics = Some(*d);
         }
+        let state = match action {
+            FailureAction::Park => RunState::Parked,
+            FailureAction::Abort => {
+                info.action = None;
+                RunState::Failed
+            }
+        };
+        self.stop(state, Some(Reason::StepFailed), false, info, None, |file| {
+            record_mut(file, index, &step.name).status = StepStatus::Failed;
+        })
     }
 
     /// Best effort: its own failure is only logged (§4.3).
@@ -1811,6 +1814,7 @@ impl<'r, 'a> Runner<'r, 'a> {
         TransitionInfo {
             step: index.map(|i| dir_label(i, &self.flow.steps[usize::from(i) - 1].name)),
             summary: Some(summary),
+            diagnostics: None,
             action: Some(action),
             verdict: None,
             also: None,
@@ -1867,11 +1871,21 @@ impl<'r, 'a> Runner<'r, 'a> {
         to: RunState,
         reason: Option<Reason>,
         quiet: bool,
-        info: TransitionInfo,
+        mut info: TransitionInfo,
         wait: Option<Wait>,
         change: impl FnOnce(&mut RunFile),
     ) -> Result<()> {
         let terminal = to.is_terminal();
+        if matches!(to, RunState::Parked | RunState::Failed) {
+            let diagnostics = info.diagnostics.get_or_insert_default();
+            if let Some((number, name)) = info.step.as_deref().and_then(|s| s.split_once('-'))
+                && let Ok(index) = number.parse()
+                && let Ok(paths) = self.context.layout.step(index, name)
+                && fs::symlink_metadata(paths.log()).is_ok_and(|m| m.is_file())
+            {
+                diagnostics.log_path = paths.log().to_str().map(str::to_owned);
+            }
+        }
         let mut held = Vec::new();
         let seq = self
             .store
@@ -1962,6 +1976,7 @@ impl<'r, 'a> Runner<'r, 'a> {
             record.evidence = evidence;
             record.status = StepStatus::Ok;
             record.reason = reason;
+            record.signal = None;
             record.exit = exit;
             record.error = None;
             record.ended = Some(ended);
@@ -2310,6 +2325,7 @@ fn record_mut<'f>(file: &'f mut RunFile, index: u8, name: &str) -> &'f mut StepR
                     reason: None,
                     attempts: 0,
                     exit: None,
+                    signal: None,
                     error: None,
                     started: None,
                     ended: None,

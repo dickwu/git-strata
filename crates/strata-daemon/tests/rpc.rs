@@ -410,8 +410,16 @@ fn webhook_rpc_params_are_closed_and_default_to_async_delivery() {
     let q = req(frame("webhook_emit", json!({"event":"flow.failed"}))).unwrap();
     assert!(
         matches!(q.params, Params::WebhookEmit(p) if p.event_id.is_none()
-        && p.hooks.is_empty() && !p.sync && !p.dry_run)
+        && p.hooks.is_empty() && !p.sync && !p.dry_run && p.diagnostics.is_none())
     );
+    let q = req(frame(
+        "webhook_emit",
+        json!({"event":"flow.parked",
+        "diagnostics":{"exit_code":2, "step_reason":"candidate_changed"}}),
+    ))
+    .unwrap();
+    assert!(matches!(q.params, Params::WebhookEmit(p)
+        if p.diagnostics.as_ref().is_some_and(|d| d.exit_code == Some(2) && d.signal.is_none())));
     let q = req(frame(
         "webhook_emit",
         json!({
@@ -435,6 +443,14 @@ fn webhook_rpc_params_are_closed_and_default_to_async_delivery() {
         frame("webhook_emit", json!({})),
         frame("webhook_emit", json!({"event":1})),
         frame("webhook_emit", json!({"event":"flow.failed", "sync":"yes"})),
+        frame(
+            "webhook_emit",
+            json!({"event":"flow.failed", "diagnostics":{"env":{}}}),
+        ),
+        frame(
+            "webhook_emit",
+            json!({"event":"flow.failed", "diagnostics":{"exit_code":"2"}}),
+        ),
         frame(
             "webhook_emit",
             json!({"event":"flow.failed", "url":"override"}),
@@ -1471,7 +1487,11 @@ fn features_keep_their_order_and_append_the_reply_capabilities() {
     assert_eq!(features.get(measured + 20), Some(&"publish.validate_group"));
     assert_eq!(features.get(measured + 21), Some(&"memory.read.v1"));
     assert_eq!(features.get(measured + 22), Some(&"memory.strict.v1"));
-    assert_eq!(features.len(), measured + 23, "{features:?}");
+    assert_eq!(
+        features.get(measured + 23),
+        Some(&"webhook.flow_diagnostics")
+    );
+    assert_eq!(features.len(), measured + 24, "{features:?}");
     let mut seen = std::collections::BTreeSet::new();
     assert!(
         features.iter().all(|f| seen.insert(*f)),

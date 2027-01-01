@@ -19,6 +19,80 @@ use support::git;
 use support::live::{Live, write};
 
 #[test]
+fn push_warns_about_checkout_commits_even_when_the_chain_is_already_pushed() {
+    let lv = Live::new(&["tool"], &[("a.txt", b"one\n")]);
+    lv.serve(|_| {
+        let s = lv.new_session("T-local", "tool");
+        let main = lv.main("tool");
+        let run = |args: &[&str]| git(&main, lv.home.path(), args);
+        let push = || lv.run(&["push", "tool"]);
+        assert_eq!(push().err_code(), "NoCommit", "no chain yet");
+        run(&["commit", "-q", "--allow-empty", "-m", "private 0"]);
+        let mut local = vec![run(&["rev-parse", "HEAD"])];
+        let absent = push();
+        assert_eq!(absent.err_code(), "NoCommit");
+        assert_ne!(absent.code, 0);
+        assert_eq!(absent.env()["data"]["warnings"][0]["shas"], json!(local));
+        write(&lv.ws(&s, "tool"), "a.txt", b"two\n");
+        lv.run(&["publish", "--from", &format!("{s}:a.txt")]).ok();
+        let top = published(&lv);
+        for i in 1..7 {
+            run(&[
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                &format!("private {i}"),
+            ]);
+            local.push(run(&["rev-parse", "HEAD"]));
+        }
+        let check_warning = |w: &Value| {
+            assert_eq!(w["branch"], "main");
+            assert_eq!(w["count"], 7);
+            assert_eq!(
+                w["shas"],
+                json!(local.iter().rev().take(5).collect::<Vec<_>>())
+            );
+            assert!(
+                w["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("only the publish chain")
+            );
+            assert!(w["message"].as_str().unwrap().contains(&local[6][..12]));
+            assert!(!w.to_string().contains("private"));
+        };
+        let sent = push().ok();
+        assert_eq!(sent["kind"], "Pushed");
+        assert_eq!(sent["commit"], top);
+        assert_eq!(sent["warnings"][0]["kind"], "CheckoutCommits");
+        check_warning(&sent["warnings"][0]);
+        let again = push();
+        assert_eq!(again.code, 0, "{again:?}");
+        let noop = again.ok();
+        assert_eq!(noop["status"], "noop");
+        assert_eq!(noop["commit"], top);
+        assert!(noop.get("auto_close").is_none());
+        check_warning(&noop["warnings"][0]);
+        assert_eq!(run(&["rev-parse", "HEAD"]), local[6]);
+        assert_eq!(run(&["rev-parse", "refs/strata/remotes/origin/main"]), top);
+        assert_eq!(published(&lv), top);
+        let doctor = lv.run(&["doctor", "--json"]).ok();
+        let id = "repo:tool/checkout_commits";
+        assert_check(&doctor, id, "warn", "outside_publish_chain");
+        assert_no_command(&doctor, id);
+        check_warning(&check(&doctor, id)["evidence"]);
+        assert_check(&doctor, "repo:tool/chain", "pass", "ok");
+
+        run(&["switch", "-q", "-c", "included", &top]);
+        assert!(push().ok()["warnings"].as_array().is_none_or(Vec::is_empty));
+        assert!(find(&lv.run(&["doctor", "--json"]).ok(), id).is_none());
+        run(&["switch", "-q", "--detach", &local[6]]);
+        assert!(push().ok()["warnings"].as_array().is_none_or(Vec::is_empty));
+    });
+}
+
+#[test]
 fn open_publishes_proposals_and_fetches_are_listed_one_by_one() {
     let lv = Live::with_deps(&["tool"], &[("a.txt", b"one\n")], &["tool"]);
     add_to_config(&lv, "\n[repo.tool.sync]\ndeps = \"confirm\"\n");

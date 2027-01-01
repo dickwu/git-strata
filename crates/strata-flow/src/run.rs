@@ -28,7 +28,7 @@ use strata_handoff::{
     CandidateVersion, EVIDENCE_SCHEMA, HandoffFile, Layout, Manifest, StepStatus, Timestamp,
     io_error,
 };
-use strata_types::{Code, PlanId, RunId, SessionId, StrataError};
+use strata_types::{Code, FlowDiagnostics, PlanId, RunId, SessionId, StrataError};
 
 use crate::cutoff::{Clock, LocalDate};
 use crate::envelope::StepError;
@@ -185,6 +185,53 @@ pub struct Prewait {
 }
 
 impl RunFile {
+    /// A stop can name a different step from the next one to run.
+    pub fn step_by_label(&self, label: &str) -> Option<&StepRecord> {
+        let (n, name) = label.split_once('-')?;
+        let index = n.parse::<u8>().ok()?;
+        self.steps
+            .iter()
+            .find(|r| r.index == index && r.name == name)
+    }
+
+    fn stop_diagnostics(
+        &self,
+        mut d: FlowDiagnostics,
+        step: Option<&str>,
+        reason: Option<Reason>,
+    ) -> FlowDiagnostics {
+        if d.plan_id.is_none() {
+            d.plan_id = self.evidence.as_ref().map(|e| e.version.plan_id.clone());
+        }
+        // A cutoff, lock wait, interrupt before spawn or manual abort can
+        // follow a previous failure at this cursor. Never reuse its error.
+        let Some(record) = step
+            .and_then(|s| self.step_by_label(s))
+            .filter(|s| match reason {
+                Some(Reason::StepFailed | Reason::CorruptState | Reason::ReviewRoundsExhausted) => {
+                    s.status == StepStatus::Failed
+                }
+                Some(Reason::Interrupted) => s.reason.as_deref() == Some("interrupted"),
+                _ => false,
+            })
+        else {
+            return d;
+        };
+        d.step_reason.clone_from(&record.reason);
+        d.exit_code = record.exit;
+        d.signal = record.signal;
+        // A git-strata child exits 1 for every error. Prefer the failing
+        // check's actual exit or signal when the envelope supplies it.
+        if let Some(check) = record.error.as_ref().and_then(StepError::check)
+            && (check.exit_code.is_some() || check.signal.is_some())
+        {
+            d.exit_code = check.exit_code;
+            d.signal = check.signal;
+        }
+        d.error = record.error.as_ref().map(|e| e.for_notice(&self.vars));
+        d
+    }
+
     /// Select a review only after seeing this locator's terminal strict run.
     /// In particular, an offer can arrive before the runner saves its plan.
     pub(crate) fn completed_slot(
@@ -322,6 +369,8 @@ pub struct StepRecord {
     pub reason: Option<String>,
     pub attempts: u32,
     pub exit: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<i32>,
     pub error: Option<StepError>,
     pub started: Option<Timestamp>,
     pub ended: Option<Timestamp>,
@@ -329,6 +378,17 @@ pub struct StepRecord {
     pub event: Option<StepEvent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<Evidence>,
+}
+
+impl StepRecord {
+    pub(crate) fn set_exit(&mut self, exit: Option<crate::exec::Exit>) {
+        use crate::exec::Exit;
+        (self.exit, self.signal) = match exit {
+            Some(Exit::Code(n)) => (Some(n), None),
+            Some(Exit::Signal(n)) => (None, Some(n)),
+            None => (None, None),
+        };
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -433,6 +493,9 @@ pub struct Transition {
     pub event_id: Option<String>,
     pub notify: Option<Notify>,
     pub summary: Option<String>,
+    /// Snapshot before resume can replace a step record or a candidate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<FlowDiagnostics>,
     pub action: Option<ActionRequired>,
     /// The `verdict.json` the event projects, for `step_blocked`.
     pub verdict: Option<PathBuf>,
@@ -447,6 +510,7 @@ pub struct Transition {
 pub struct TransitionInfo {
     pub step: Option<String>,
     pub summary: Option<String>,
+    pub diagnostics: Option<FlowDiagnostics>,
     pub action: Option<ActionRequired>,
     pub verdict: Option<PathBuf>,
     /// See [`Transition::also`].
@@ -471,6 +535,7 @@ pub struct Notice<'a> {
     pub action_required: Option<&'a ActionRequired>,
     pub verdict: Option<&'a Path>,
     pub summary: Option<&'a str>,
+    pub diagnostics: Option<&'a FlowDiagnostics>,
     /// `(from, to)` for a transition, `None` for `step.completed`.
     pub transition: Option<(Option<RunState>, RunState)>,
     /// `review.blocked`, for the hooks that this event does not reach.
@@ -922,6 +987,9 @@ impl RunStore {
         let at = timestamp(clock.now());
         self.update(clock, |file| {
             change(file);
+            let diagnostics = info
+                .diagnostics
+                .map(|d| file.stop_diagnostics(d, info.step.as_deref(), reason));
             file.seq += 1;
             let seq = file.seq;
             file.state = to;
@@ -936,6 +1004,7 @@ impl RunStore {
                 event_id: event.map(|_| event_id(&file.run_id, seq)),
                 notify: event.map(|_| Notify::Pending),
                 summary: info.summary,
+                diagnostics,
                 action: info.action,
                 verdict: info.verdict,
                 also: info.also.filter(|_| event.is_some()),
@@ -1025,6 +1094,7 @@ impl RunStore {
             action_required: None,
             verdict: None,
             summary: None,
+            diagnostics: None,
             transition: None,
             also: None,
         };
@@ -1038,6 +1108,7 @@ impl RunStore {
                 verdict: t.verdict.as_deref(),
                 also: t.also.as_deref(),
                 summary: t.summary.as_deref(),
+                diagnostics: t.diagnostics.as_ref(),
                 transition: Some((t.from, t.to)),
                 ..base(event, event_id)
             });
@@ -1159,6 +1230,7 @@ pub(crate) fn new_run_file_in_state(
             event_id: None,
             notify: None,
             summary: None,
+            diagnostics: None,
             action: None,
             verdict: None,
             also: None,

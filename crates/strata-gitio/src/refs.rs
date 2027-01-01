@@ -90,6 +90,31 @@ pub(crate) fn parse_oid(out: &[u8], what: &str) -> Result<CommitOid> {
 }
 
 impl Git {
+    /// The configured checkout's local branch and its commit. A detached or
+    /// unborn HEAD has no local branch tip to compare with a publish chain.
+    pub fn checkout_branch(&self) -> Result<Option<(String, CommitOid)>> {
+        let mut c = self.command();
+        c.current_dir(&self.inner.root_real)
+            .args(["symbolic-ref", "--quiet", "HEAD"]);
+        let out = self.run(c, Opts::c().timeout(crate::command::QUERY_TIMEOUT))?;
+        if out.status == Some(1) {
+            return Ok(None);
+        }
+        if !out.ok() {
+            return Err(failed("symbolic-ref", &out));
+        }
+        let Some(name) = std::str::from_utf8(&out.stdout)
+            .ok()
+            .map(|s| s.trim_end_matches('\n'))
+            .filter(|s| s.starts_with("refs/heads/") && ref_format_ok(s))
+        else {
+            return Ok(None);
+        };
+        Ok(self
+            .resolve_commit(name)?
+            .map(|tip| (name["refs/heads/".len()..].to_owned(), tip)))
+    }
+
     /// The commit `name` (under `refs/strata/`) points at, or `None`.
     pub fn read_ref(&self, name: &str) -> Result<Option<CommitOid>> {
         check_strata_ref(name)?;

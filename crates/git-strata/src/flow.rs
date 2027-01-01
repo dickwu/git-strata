@@ -426,6 +426,7 @@ fn drive(
     let mut host = CliHost {
         ctx,
         run_id,
+        baseline: candidate::Baseline::default(),
         config: config.clone(),
         session,
         main_repo: flow.repo.clone(),
@@ -519,18 +520,29 @@ fn outcome(layout: &Layout, file: &RunFile, before: u64) -> Envelope {
     let data = data_of(layout, file, before);
     let run_id = &file.run_id;
     let resume = format!("git-strata flow resume {run_id}");
-    let cause = file
-        .transitions
-        .last()
-        .and_then(|t| t.reason)
-        .map(|r| r.as_str());
-    let record = file.steps.iter().find(|r| r.index == file.cursor.step);
+    let stopped = file.transitions.last();
+    let cause = stopped.and_then(|t| t.reason).map(|r| r.as_str());
+    // A discarded candidate rewinds to test one. The transition identifies
+    // the command that actually failed, even when it was the reviewer.
+    let record = match stopped.and_then(|t| t.step.as_deref()) {
+        Some(step) => file.step_by_label(step),
+        None => file.steps.iter().find(|r| r.index == file.cursor.step),
+    };
+    let failed_step = record.map_or(&file.cursor.name, |r| &r.name);
+    let diagnostics = stopped.and_then(|t| t.diagnostics.as_ref());
     let mut step_error = record.and_then(|r| r.error.clone());
     // Keep the machine-readable flow reason and expose the same fields as
     // a direct CheckFailed, once. Never attribute an older attempt's output
     // to a subsequent stop for a lock, a cutoff or cancellation.
     let check = step_error.as_mut().and_then(|e| e.detail.take());
-    let with_check = |mut detail: Value| {
+    let with_diagnostics = |mut detail: Value| {
+        if let Some(d) = diagnostics
+            && let Value::Object(mut fields) = json!(d)
+        {
+            // The local step_error and check detail remain authoritative.
+            fields.remove("error");
+            detail.as_object_mut().unwrap().extend(fields);
+        }
         if cause == Some("step_failed")
             && let Some(check) = check
         {
@@ -574,18 +586,22 @@ fn outcome(layout: &Layout, file: &RunFile, before: u64) -> Envelope {
             Envelope::err_with(error, data)
         }
         RunState::Parked => {
-            let error = StrataError::new(
-                Code::Busy,
-                "the flow is parked; resume it explicitly once the cause is gone",
-            )
-            .with_detail(with_check(json!({
-                "reason": "flow_parked",
-                "run_id": run_id,
-                "cause": cause,
-                "step": file.cursor.name,
-                "fix": resume,
-                "retry_safe": false,
-            })));
+            let message = stopped
+                .filter(|_| {
+                    diagnostics
+                        .is_some_and(|d| d.step_reason.as_deref() == Some("candidate_changed"))
+                })
+                .and_then(|t| t.summary.as_deref())
+                .unwrap_or("the flow is parked; resume it explicitly once the cause is gone");
+            let error =
+                StrataError::new(Code::Busy, message).with_detail(with_diagnostics(json!({
+                    "reason": "flow_parked",
+                    "run_id": run_id,
+                    "cause": cause,
+                    "step": failed_step,
+                    "fix": resume,
+                    "retry_safe": false,
+                })));
             Envelope::err_with(error, data)
         }
         RunState::Failed => {
@@ -614,7 +630,7 @@ fn outcome(layout: &Layout, file: &RunFile, before: u64) -> Envelope {
                 ),
                 Some(_) => (Code::CheckFailed, "flow_failed", "the flow run failed"),
             };
-            let error = StrataError::new(code, message).with_detail(with_check(json!({
+            let error = StrataError::new(code, message).with_detail(with_diagnostics(json!({
                 "reason": reason,
                 "run_id": run_id,
                 "step": file.cursor.name,
@@ -1036,6 +1052,9 @@ fn run_entry(run: &Layout, file: &RunFile) -> Value {
             if let Some(e) = &r.evidence {
                 step["plan_id"] = json!(e.version.plan_id);
             }
+            if let Some(signal) = r.signal {
+                step["signal"] = json!(signal);
+            }
             step
         })
         .collect();
@@ -1073,6 +1092,9 @@ fn run_entry(run: &Layout, file: &RunFile) -> Value {
     if file.schema_version == strata_handoff::EVIDENCE_SCHEMA {
         entry["evidence"] = json!(file.evidence);
         entry["step"]["review_round"] = json!(file.cursor.review_round);
+    }
+    if let Some(d) = file.transitions.last().and_then(|t| t.diagnostics.as_ref()) {
+        entry["diagnostics"] = json!(d);
     }
     entry
 }
@@ -1252,6 +1274,7 @@ fn preview_raw(source: &str, vars: &BTreeMap<String, String>) -> String {
 struct CliHost<'a> {
     ctx: &'a Ctx,
     run_id: &'a RunId,
+    baseline: candidate::Baseline,
     config: Config,
     session: Option<SessionId>,
     main_repo: Option<RepoName>,
@@ -1295,7 +1318,7 @@ impl Host for CliHost<'_> {
     }
 
     fn verify_candidate(&mut self, root: &Path, version: &CandidateVersion) -> Result<()> {
-        candidate::verify(root, version)
+        self.baseline.verify(root, version)
     }
 
     fn execute_plan(&mut self, id: &PlanId, after_human: bool) -> Result<()> {
@@ -1568,18 +1591,22 @@ impl DaemonNotifier<'_> {
             .verdict
             .and_then(|p| crate::webhook::verdict(&p.to_string_lossy(), Some(run_id)).ok());
         let handoff_manifest = Layout::new(&self.root, notice.run_id.clone()).manifest();
-        self.ctx.call(
-            "webhook_emit",
-            json!({
-                "event": event, "hooks": hooks, "event_id": notice.event_id,
-                "run_id": run_id, "flow": notice.flow, "session": notice.session,
-                "ticket": notice.ticket, "step": notice.step, "status": notice.status,
-                "reason": notice.reason, "action_required": notice.action_required,
-                "verdict": verdict, "handoff_manifest": handoff_manifest,
-                "summary": notice.summary, "sync": false, "dry_run": false,
-            }),
-            Kind::Write,
-        )?;
+        let mut params = json!({
+            "event": event, "hooks": hooks, "event_id": notice.event_id,
+            "run_id": run_id, "flow": notice.flow, "session": notice.session,
+            "ticket": notice.ticket, "step": notice.step, "status": notice.status,
+            "reason": notice.reason, "action_required": notice.action_required,
+            "verdict": verdict, "handoff_manifest": handoff_manifest,
+            "summary": notice.summary, "sync": false, "dry_run": false,
+        });
+        let mut call = self.ctx.begin_call("webhook_emit", Kind::Write, None)?;
+        if matches!(event, strata_flow::EVENT_PARKED | strata_flow::EVENT_FAILED)
+            && let Some(diagnostics) = notice.diagnostics
+            && rpc::has_feature(&call.status, "webhook.flow_diagnostics")
+        {
+            params["diagnostics"] = json!(diagnostics);
+        }
+        call.send(&params)?;
         Ok(())
     }
 }

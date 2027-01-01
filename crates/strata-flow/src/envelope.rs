@@ -7,11 +7,12 @@
 //! exit status (0 or 1) cannot tell causes apart, so the decision rests on
 //! `error.code`, then `error.detail.reason`; `message` is never parsed.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use strata_types::{Code, StrataError};
+use strata_types::{Code, FlowError, StrataError, redact};
 
 use crate::Reason;
 use crate::exec::{Failure, Outcome};
@@ -34,7 +35,7 @@ impl fmt::Debug for Envelope {
     }
 }
 
-/// The parts of `error` the engine branches on. `message` is dropped.
+/// The engine never branches on diagnostic text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EnvelopeError {
     /// `None` for a code this build does not know.
@@ -44,6 +45,25 @@ pub struct EnvelopeError {
     /// `detail.command`, the gated command's label such as `publish` or
     /// `deps approve`, if it is short printable text.
     pub command: Option<String>,
+    message: Message,
+}
+
+/// Held only until the projection for a stopped attempt is made.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) enum Message {
+    #[default]
+    Absent,
+    Text(String),
+    Check(Box<CheckFailure>),
+    /// Verification of an already delivered plan follows the ordinary step
+    /// policy. Keep its diagnostic through retries without replacing the plan.
+    Candidate(Box<strata_types::FlowDiagnostics>),
+}
+
+impl fmt::Debug for Message {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<omitted>")
+    }
 }
 
 impl Envelope {
@@ -79,18 +99,80 @@ pub fn parse_envelope(stdout_tail: &[u8]) -> Option<Envelope> {
         (true, Value::Null) => None,
         (false, Value::Object(error)) => {
             let code = error.get("code")?.as_str()?;
-            error.get("message")?.as_str()?;
+            let message = error.get("message")?.as_str()?;
             let detail = error.get("detail");
             let text = |key: &str| detail.and_then(|d| d.get(key)).and_then(Value::as_str);
+            let code = serde_json::from_value(Value::String(code.to_owned())).ok();
+            let check = detail
+                .filter(|_| code == Some(Code::CheckFailed))
+                .and_then(|d| CheckFailure::deserialize(d).ok());
             Some(EnvelopeError {
-                code: serde_json::from_value(Value::String(code.to_owned())).ok(),
+                code,
                 reason: text("reason").filter(|r| snake_word(r)).map(str::to_owned),
                 command: text("command").filter(|c| label(c)).map(str::to_owned),
+                message: match check {
+                    Some(c) => Message::Check(Box::new(c)),
+                    None => Message::Text(message.to_owned()),
+                },
             })
         }
         _ => return None,
     };
     Some(Envelope { ok, data, error })
+}
+
+// Replace known values before clipping. A sentinel prevents one replacement
+// from expanding another when a variable happens to match part of the marker.
+fn mask<'a>(raw: &str, values: impl Iterator<Item = &'a String>) -> String {
+    // Classify credentials before replacing literals. A rendered value
+    // might itself match part of a flag such as --password.
+    let mut text = redact::diagnostic(&crate::clean_text(raw));
+    let mut values: Vec<_> = values.filter(|v| !v.is_empty()).collect();
+    values.sort_unstable_by_key(|v| std::cmp::Reverse(v.len()));
+    for value in values {
+        let clean = crate::clean_text(value);
+        if !clean.is_empty() && text.contains(&clean) {
+            text = text.replace(&clean, "\0");
+        }
+    }
+    text.replace('\0', "[redacted]")
+}
+
+pub(crate) fn private_values(
+    env: &BTreeMap<String, String>,
+) -> impl Iterator<Item = &String> + Clone {
+    env.iter().filter_map(|(k, v)| {
+        // These names already appear in the event, and a short step
+        // name like "test" can otherwise hide the failing command.
+        (!matches!(
+            k.as_str(),
+            "STRATA_FLOW_STEP"
+                | "STRATA_FLOW_NAME"
+                | "STRATA_SESSION"
+                | "STRATA_REPO"
+                | "STRATA_FLOW_RUN_ID"
+                | "STRATA_FLOW_PLAN_ID"
+        ))
+        .then_some(v)
+    })
+}
+
+/// Remove the rendered environment while it is still available. No child
+/// data, arbitrary detail, or raw error text goes into a notification.
+pub(crate) fn step_envelope(stdout: &[u8], env: &BTreeMap<String, String>) -> Option<Envelope> {
+    let mut envelope = parse_envelope(stdout)?;
+    if let Some(e) = &mut envelope.error {
+        let values = private_values(env);
+        match &mut e.message {
+            Message::Text(text) => *text = mask(text, values),
+            Message::Check(check) => {
+                check.command = mask(&check.command, values.clone());
+                check.output_tail = mask(&check.output_tail, values);
+            }
+            Message::Absent | Message::Candidate(_) => {}
+        }
+    }
+    Some(envelope)
 }
 
 fn snake_word(text: &str) -> bool {
@@ -114,6 +196,8 @@ fn label(text: &str) -> bool {
 pub struct StepError {
     pub code: String,
     pub reason: Option<String>,
+    #[serde(skip)]
+    pub(crate) message: Message,
     /// Local diagnostics from a strict publish check, never a child's envelope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<CheckFailure>,
@@ -121,7 +205,7 @@ pub struct StepError {
 
 /// Only these fields from the host's CheckFailed can enter the run record.
 /// The command and output may contain private values. Keep both out of Debug
-/// and transition summaries (including notifications).
+/// and transition summaries. A notification gets only a redacted excerpt.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckFailure {
     pub command: String,
@@ -159,6 +243,7 @@ impl StepError {
         Self {
             code: error.code.map_or("unrecognized", Code::as_str).to_owned(),
             reason: error.reason.clone(),
+            message: error.message.clone(),
             detail: None,
         }
     }
@@ -168,6 +253,7 @@ impl StepError {
     pub fn of_error(error: &StrataError) -> Self {
         Self {
             code: error.code.as_str().to_owned(),
+            message: Message::Text(error.message.clone()),
             reason: error
                 .detail
                 .as_ref()
@@ -176,6 +262,37 @@ impl StepError {
                 .filter(|r| snake_word(r))
                 .map(str::to_owned),
             detail: None,
+        }
+    }
+
+    pub(crate) fn check(&self) -> Option<&CheckFailure> {
+        match &self.message {
+            Message::Check(check) => Some(check),
+            _ => self.detail.as_ref(),
+        }
+    }
+
+    pub(crate) fn for_notice(&self, vars: &BTreeMap<String, String>) -> FlowError {
+        let safe = |raw: &str| mask(raw, vars.values());
+        let message = if let Some(check) = self.check() {
+            let mut command = safe(&check.command);
+            command.truncate(command.floor_char_boundary(384));
+            let tail = safe(&check.output_tail);
+            let start = tail.ceil_char_boundary(tail.len().saturating_sub(512));
+            format!("Check `{command}` failed. {}", &tail[start..])
+        } else if matches!(self.message, Message::Candidate(_)) {
+            "The exported inputs of the delivered plan changed.".to_owned()
+        } else if let Message::Text(text) = &self.message {
+            let mut message = safe(text);
+            message.truncate(message.floor_char_boundary(1024));
+            message
+        } else {
+            String::new()
+        };
+        FlowError {
+            code: self.code.clone(),
+            reason: self.reason.clone(),
+            message: (!message.is_empty()).then_some(message),
         }
     }
 }

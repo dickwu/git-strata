@@ -687,6 +687,8 @@ to copy the full value. I can also tab to its Copy button or drag to select text
 6. **`publish --from SESSION:PATH ...`** commits onto each repo's publish
    branch (after taking a fresh `BeforePublish` checkpoint of each batch).
 7. **`push REPO`** pushes the publish chain, only when the human asked.
+   I treat `data.status: "noop"` as success and check `data.warnings` for
+   checkout commits that stayed local.
 8. **Read the publish reply.** Read `data.auto_close.sessions[<your session id>]`
    (`data.closed` is the whole group's and never counts other sessions the push
    re-judged). If its `closed` is `true` the session is gone: there is nothing
@@ -1520,6 +1522,12 @@ previews `data.body` without sending. Commands in the payload are instructions
 for a person, not executed or approved. Keep secrets out of event fields and
 files: the daemon stores queued bodies in its outbox.
 
+For `flow.parked` and `flow.failed` I can read the step reason, exit code
+or signal, plan ID, local log path and changed input paths in the
+[webhook body](skills/git-strata/reference.md#outbound-webhooks). For
+`CheckFailed` I include a redacted excerpt of the command and output tail.
+I keep sensitive data out of check output even with redaction enabled.
+
 The desktop app lists the configured webhooks in a session's detail: the host
 each one posts to, its events, whether it is on, and how its last delivery went.
 It shows no key, token or header value, and not the rest of the URL.
@@ -1569,6 +1577,13 @@ candidate and its baseline, and runs tests and review against that export.
 Send build outputs to `$STRATA_FLOW_OUTPUT_DIR`. The reviewer passes
 `--evidence {{ review.evidence }}` to `handoff verdict`. A fix runs in the
 source session and starts a new plan with all tests due again.
+
+When a command changes a candidate, I check `error.detail.changed_paths`
+and `changed_path_count`. I still get `exit_code` or `signal` when
+`candidate_changed` takes priority. For example, if TypeScript exits 2
+and writes `tsconfig.tsbuildinfo`, I fix the type errors and direct
+`--tsBuildInfoFile` to `"$STRATA_FLOW_OUTPUT_DIR/tsconfig.tsbuildinfo"`
+before resuming. I rerun all required tests on the new candidate.
 
 I can set `strict_publish.message` to `"fix: {{ change }}"` and pass
 `--var change="restore the generated types"`. I can override that text
@@ -1760,6 +1775,16 @@ Upgrade both binaries before adding the new settings. See
 [group validation](docs/modules/publish.md#group-validation).
 
 ## Origin moved under the unpushed chain: push replays
+
+When the chain top already equals origin (`Equal`), I get exit 0 and
+`data.status: "noop"`. I send no commits and run no post-push auto-close.
+I still need the normal confirmation on a guarded repo. A missing chain,
+a chain behind origin or a refused push still returns a nonzero exit.
+
+I check `data.warnings[]` even on a no-op. A `CheckoutCommits` warning names
+the checked-out branch, the count and up to five newest SHAs outside the
+publish chain. Only that chain goes to origin. I can also see this warning
+in `git-strata doctor --repo REPO` as `checkout_commits`.
 
 A repo with `publish.push = false` keeps its published commits on
 `refs/strata/publish/<branch>` until `git-strata push`. When someone else
@@ -1996,7 +2021,7 @@ staging directory left behind as `PublishStagingLeft` until it is gone
 | `Conflict` (`merge_conflicts`) | nothing was [merged](#merging-a-fork); make each path of `detail.repos.<repo>.conflicts` the same in both sessions, or undo it in one, and merge again |
 | `Conflict` (`assigned`) | another session owns the path; do not retry |
 | `NoMatch` | a `--from` path is not checkpointed; checkpoint, rerun |
-| `NoCommit` | nothing new; not a failure |
+| `NoCommit` | I check the chain state before retrying. For an equal chain I get a successful `push` with `status: "noop"` instead. |
 | `Dirty` | `rm` on unpublished work (`detail.repos`, `detail.untracked_repos`, `detail.unresolved`); mark done and tell the human what remains; agents never run `rm --discard` or seek a bypass |
 | `Dirty` (`snapshot_incomplete`) | `snapshot create --strict` would leave out what `detail.uncaptured` names. Never edit or revert a sibling to get past it: tell the human, or drop `--strict` and say what the snapshot does not cover |
 | `OpenFiles` (`caller_cwd`) | run `detail.fix` from outside, preserving its repo/resolution flags; then cd back |
@@ -2077,7 +2102,7 @@ git-strata doctor --repo tool --json   # every check and the whole timing record
 | `store` | `open`, `sessions`, `publishes`, `proposals`, and without `--session` / `--repo` also `integrity` and `leftovers` | the store is missing, it or a list in it cannot be read, or a removed session left its directory |
 | `publish:N` | `finished` | a publish was interrupted or its outcome is unknown |
 | `proposal:N` | `decided` | a dependency proposal waits for approval, or its install failed or does not begin |
-| `repo:R` | `checkout`, `fetch`, `chain` | the main checkout cannot be read, the last fetch failed, or published commits are not on origin |
+| `repo:R` | `checkout`, `fetch`, `chain`, `checkout_commits` | I check for an unreadable checkout, failed fetch, unpushed chain or local commits outside the chain |
 | `repo:R` | `memory` | I check the current edition and leftover staging only with `--repo` or for tracked repos of an active `--session`. I leave any damage for owner inspection. |
 | `session:S` | `state`, `leftovers` | a session was left half created or half removed, or a failed `add` left files in it |
 | `workspace:S/R` | `files`, `deps`, `sync`, `trees` | the workspace is incomplete, its dependencies drifted, it is behind main, waits for a push or has conflicts, or an earlier move or restore left a tree |

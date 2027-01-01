@@ -1464,9 +1464,14 @@ fn headless_push_replays_a_diverged_chain_then_pushes() {
             core.store.rebase_pending(None).unwrap().is_empty(),
             "the adopted replay target was consumed by the move"
         );
-        // A second push has nothing left to do.
+        // The CLI maps this exact legacy reply to a no-op. The tip is
+        // the replayed copy, and no second push or replay ran.
         let r = call(&sock, "push", json!({ "repo": "tool" }));
         assert_eq!(r["error"]["code"], "NoCommit", "{r:#}");
+        assert_eq!(r["error"]["detail"]["state"], "Equal");
+        assert_eq!(r["error"]["detail"]["chain_top"], new);
+        let k = calls(&core);
+        assert_eq!((k.push, k.replay), (0, 0), "{k:?}");
     });
     drop(d);
     core.close().unwrap();

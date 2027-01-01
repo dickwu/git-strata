@@ -457,6 +457,11 @@ o = `publish_chain.origin`，c = 链顶，a = 锚点。前移只在 repo 写锁�
 
 链不领先 origin（`publish_chain` 不是 `Leads`）→ `NoCommit`，不推。不要确认的仓库，daemon 的 `push` 先 fetch，`Diverged` 时先无头重放再推（D2a）。
 
+我保留 RPC 的 `NoCommit` 和 `detail.state`，在 `Equal` 时补上 `detail.chain_top`。
+我只在 CLI 的独立 `push` 命令里把这个组合映射成退出码 0 和 `data.status: "noop"`。
+我不记录 `Pushed`，不启动推送或事后自动关闭，也不跳过已有的确认检查。
+我用实际链顶检查主 checkout 分支上的额外提交，只给出 `CheckoutCommits` 提醒。
+
 ### 5.7 `assign`
 
 把 `{ "path", "session" }` 写进这次发布行的 `outcome.assigned`。不写文件，不在会话根下留工作树。行不存在，或路径不在那次 `Conflict.detail` 里 → `NoSuchPath`。`path` 是目录 → `IsDirectory`。不合并、不推送、不占 repo 写锁。下一次 `publish` 若仍选这条路径，批次的会话必须是被点名的那一个，否则 `Conflict`，`detail.reason = "assigned"`。这只是点名，不代替人把文件改好。

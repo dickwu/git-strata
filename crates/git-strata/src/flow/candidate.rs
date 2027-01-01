@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::Write;
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 
@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use strata_flow::StrictPublish;
 use strata_flow::runner::{Plan, PlanState};
 use strata_handoff::{CandidateVersion, RepoVersion, io_error};
+use strata_overlay::InputManifest;
 use strata_types::{
     BlobId, Code, CommitOid, Config, PlanId, RepoName, RepoPath, SessionId, StrataError, TreeOid,
 };
@@ -181,24 +182,125 @@ pub(super) fn materialize(config: &Config, plan: &Plan, root: &Path) -> Result<B
     file.write_all(diff.to_string().as_bytes())
         .map_err(io_error)?;
     file.sync_all().map_err(io_error)?;
-    strata_overlay::input_fingerprint(&inputs)
+    let snapshot = strata_overlay::input_manifest(&inputs)?;
+    let stamp = snapshot.fingerprint()?;
+    // A resume can find a change before it runs any command. Keep a private
+    // diagnostic index outside the controlled inputs, never as evidence.
+    if let Ok(file) = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(root.join("input-stamps.json"))
+    {
+        let _ = serde_json::to_writer(BufWriter::new(file), &snapshot);
+    }
+    Ok(stamp)
 }
 
-pub(super) fn verify(root: &Path, version: &CandidateVersion) -> Result<()> {
-    for path in [root, &root.join("inputs"), &root.join("out")] {
-        if !fs::symlink_metadata(path).map_err(io_error)?.is_dir() {
-            return Err(mismatch());
+fn saved_stamps(root: &Path, expected: &BlobId) -> Option<InputManifest> {
+    const MAX: u64 = 64 << 20;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(root.join("input-stamps.json"))
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX {
+        return None;
+    }
+    let saved: InputManifest = serde_json::from_reader(BufReader::new(file.take(MAX))).ok()?;
+    (saved.fingerprint().ok()? == *expected).then_some(saved)
+}
+
+#[derive(Default)]
+pub(super) struct Baseline(Option<(BlobId, InputManifest)>);
+
+impl Baseline {
+    pub(super) fn verify(&mut self, root: &Path, version: &CandidateVersion) -> Result<()> {
+        let changed = || {
+            StrataError::new(Code::Drift, "the exported candidate inputs changed")
+                .with_detail(json!({"reason":"candidate_changed"}))
+        };
+        for (name, path) in [
+            (".", root.to_owned()),
+            ("inputs", root.join("inputs")),
+            ("out", root.join("out")),
+        ] {
+            if !fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+                return Err(
+                    changed().with_detail(json!({"reason":"candidate_changed","path":name}))
+                );
+            }
         }
+        let current = strata_overlay::input_manifest(&root.join("inputs"))?;
+        let stamp = current.fingerprint()?;
+        if stamp == version.inputs {
+            self.0 = Some((stamp, current));
+            return Ok(());
+        }
+        // Only a freshly computed match can pass. The prior stamps explain
+        // the refusal, even if a child also removed the on-disk index.
+        let before = self
+            .0
+            .take()
+            .filter(|(id, _)| *id == version.inputs)
+            .map(|(_, snapshot)| snapshot)
+            .or_else(|| saved_stamps(root, &version.inputs));
+        let Some(before) = before else {
+            return Err(changed());
+        };
+        let (count, paths) = current.changes(&before, 20);
+        Err(changed().with_detail(json!({
+            "reason":"candidate_changed", "changed_paths":paths, "changed_path_count":count,
+        })))
     }
-    if strata_overlay::input_fingerprint(&root.join("inputs"))? != version.inputs {
-        return Err(mismatch());
-    }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_index_explains_drift_after_resume_but_can_never_approve_a_change() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let inputs = root.join("inputs");
+        fs::create_dir_all(inputs.join("src/tool")).unwrap();
+        fs::create_dir(root.join("out")).unwrap();
+        let before = strata_overlay::input_manifest(&inputs).unwrap();
+        let version = CandidateVersion {
+            plan_id: "plan-abcdefgh".to_owned().try_into().unwrap(),
+            repos: BTreeMap::new(),
+            inputs: before.fingerprint().unwrap(),
+        };
+        let index = root.join("input-stamps.json");
+        fs::write(&index, serde_json::to_vec(&before).unwrap()).unwrap();
+        let mut active = Baseline::default();
+        active.verify(root, &version).unwrap();
+        for i in 0..24 {
+            fs::write(inputs.join(format!("src/tool/{i:02}")), "generated").unwrap();
+        }
+        let changed = Baseline::default()
+            .verify(root, &version)
+            .unwrap_err()
+            .detail
+            .unwrap();
+        assert_eq!(changed["changed_paths"].as_array().unwrap().len(), 20);
+        assert_eq!(changed["changed_paths"][19], "src/tool/19");
+        assert_eq!(changed["changed_path_count"], 24);
+        // A child cannot supply an alternative baseline for diagnostics.
+        let fake = strata_overlay::input_manifest(&inputs).unwrap();
+        fs::write(&index, serde_json::to_vec(&fake).unwrap()).unwrap();
+        let refused = Baseline::default().verify(root, &version).unwrap_err();
+        assert_eq!(refused.code, Code::Drift);
+        assert!(refused.detail.unwrap().get("changed_paths").is_none());
+        assert_eq!(
+            active.verify(root, &version).unwrap_err().detail.unwrap(),
+            changed
+        );
+        fs::remove_file(&index).unwrap();
+        assert!(Baseline::default().verify(root, &version).is_err());
+    }
 
     fn ready() -> Value {
         json!({

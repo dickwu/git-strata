@@ -1,9 +1,11 @@
+use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use strata_types::{
-    Code, SessionId, StrataError, WEBHOOK_EVENT_TEST, is_subscribable_webhook_event, serde_rfc3339,
+    Code, FlowDiagnostics, SessionId, StrataError, WEBHOOK_EVENT_TEST,
+    is_subscribable_webhook_event, redact, serde_rfc3339,
 };
 
 use crate::text::{clean, clip};
@@ -28,6 +30,8 @@ pub struct EventFields {
     pub verdict: Option<VerdictBrief>,
     pub handoff_manifest: Option<String>,
     pub summary: Option<String>,
+    /// Optional projection of a flow.parked or flow.failed transition.
+    pub diagnostics: Option<FlowDiagnostics>,
     /// Proposal lifecycle events only; absent from every other body.
     pub proposal: Option<ProposalNotice>,
 }
@@ -71,7 +75,7 @@ pub struct Body {
     pub clipped: Vec<&'static str>,
 }
 
-// Field order is part of the wire format. Only `truncated` may be absent.
+// Keep the v1 base fields in wire order. Event-specific fields are additive.
 #[derive(Serialize)]
 struct Payload<'a> {
     schema_version: u8,
@@ -92,6 +96,8 @@ struct Payload<'a> {
     summary: Option<String>,
     #[serde(flatten)]
     proposal: Option<ProposalPayload<'a>>,
+    #[serde(flatten)]
+    diagnostics: Option<FlowDiagnostics>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     truncated: Vec<&'static str>,
 }
@@ -140,6 +146,11 @@ pub fn build(fields: &EventFields) -> Result<Body, StrataError> {
         verdict: fields.verdict.clone().map(Verdict::Full),
         handoff_manifest: fields.handoff_manifest.as_deref(),
         summary: fields.summary.as_deref().map(clean),
+        diagnostics: fields
+            .diagnostics
+            .as_ref()
+            .filter(|_| matches!(fields.event.as_str(), "flow.parked" | "flow.failed"))
+            .cloned(),
         proposal: fields.proposal.as_ref().map(|p| ProposalPayload {
             proposal_id: p.proposal_id,
             repo: &p.repo,
@@ -170,6 +181,47 @@ pub fn build(fields: &EventFields) -> Result<Body, StrataError> {
 
 impl Payload<'_> {
     fn apply_budgets(&mut self) -> Result<(), StrataError> {
+        if let Some(d) = &mut self.diagnostics {
+            if let Some(error) = &mut d.error {
+                error.message = error
+                    .message
+                    .as_deref()
+                    .map(|s| redact::diagnostic(&clean(&redact::diagnostic(s))));
+                if clip(&mut error.message, 1024) {
+                    self.truncated.push("error.message");
+                }
+            }
+            if d.changed_paths.len() > 20
+                || d.changed_path_count
+                    .is_some_and(|n| n > d.changed_paths.len())
+            {
+                d.changed_paths.truncate(20);
+                self.truncated.push("changed_paths");
+            }
+            for path in &mut d.changed_paths {
+                *path = redact::path(&clean(path));
+            }
+            if let Some(path) = &d.log_path {
+                let expected = self
+                    .handoff_manifest
+                    .zip(self.step)
+                    .and_then(|(manifest, step)| {
+                        Some(
+                            Path::new(manifest)
+                                .parent()?
+                                .join("steps")
+                                .join(step)
+                                .join("run.log"),
+                        )
+                    });
+                if expected.as_deref() != Some(Path::new(path))
+                    || over_escaped_limit(Some(path), 1100)?
+                {
+                    d.log_path = None;
+                    self.truncated.push("log_path");
+                }
+            }
+        }
         if clip(&mut self.summary, SUMMARY_BUDGET) {
             self.truncated.push("summary");
         }
@@ -208,7 +260,12 @@ impl Payload<'_> {
 
     // Make exactly one effective change, skipping absent or already-small fields.
     fn shrink(&mut self, budget: &mut usize) -> bool {
-        let name = if self.summary.is_some() {
+        let name = if let Some(d) = &mut self.diagnostics
+            && d.changed_paths.len() > 1
+        {
+            d.changed_paths.pop();
+            "changed_paths"
+        } else if self.summary.is_some() {
             loop {
                 *budget /= 2;
                 if clip(&mut self.summary, *budget) {
@@ -228,6 +285,20 @@ impl Payload<'_> {
             "verdict"
         } else if self.ticket.take().is_some() {
             "ticket"
+        } else if let Some(d) = &mut self.diagnostics {
+            if d.log_path.take().is_some() {
+                "log_path"
+            } else if d.changed_paths.pop().is_some() {
+                "changed_paths"
+            } else if let Some(error) = &mut d.error
+                && let Some(message) = &error.message
+            {
+                let half = message.len() / 2;
+                clip(&mut error.message, if half < 3 { 0 } else { half });
+                "error.message"
+            } else {
+                return false;
+            }
         } else {
             return false;
         };
@@ -278,6 +349,20 @@ fn validate(f: &EventFields) -> Result<(), StrataError> {
         })
     {
         return Err(invalid("webhook_step"));
+    }
+    let reason = |s: &str| {
+        (1..=64).contains(&s.len())
+            && s.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    };
+    if let Some(d) = &f.diagnostics
+        && (d.step_reason.as_deref().is_some_and(|s| !reason(s))
+            || d.error.as_ref().is_some_and(|e| {
+                e.reason.as_deref().is_some_and(|s| !reason(s))
+                    || (e.code != "unrecognized" && !Code::ALL.iter().any(|c| c.as_str() == e.code))
+            }))
+    {
+        return Err(invalid("webhook_diagnostics"));
     }
     Ok(())
 }

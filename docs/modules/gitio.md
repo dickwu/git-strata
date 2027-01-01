@@ -1392,3 +1392,11 @@ that. Line numbers count as in `Hunk`. Tests: the unit tests in `src/lines.rs`.
 The daemon builds its staged periodic fetch with the repository handle's
 sanitized command. In tests that handle supplies the fixture HOME, XDG config
 directory and file-only transport policy to Git and its upload-pack child.
+
+## Checkout branch diagnostics
+
+I resolve `symbolic-ref --quiet HEAD` in the configured checkout and read
+the resulting local branch tip. I skip detached or unborn branches.
+I compare the tip with the published commit using `count_between` and
+`history_between` across all parents. I return only the newest five IDs
+in the warning and leave the checkout, its index and its refs untouched.

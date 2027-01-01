@@ -148,6 +148,7 @@ impl Fixture {
             }),
             verdict: None,
             handoff_manifest: None,
+            diagnostics: None,
             proposal: None,
         }
     }

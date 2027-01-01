@@ -974,3 +974,12 @@ pub enum PlanStep {                   // snake_case in JSON
   the remote may know more than the result says.
 
 All fields are additive: a reader ignores the ones it does not know.
+
+## Flow notification data
+
+I share `FlowDiagnostics` and `FlowError` between the runner and the
+webhook emitter. I use a closed set of optional diagnostic fields and
+default missing additions when reading older data. I keep arbitrary
+error detail and raw messages out of the event. I use the same
+`redact` credential rules for process arguments and diagnostic text.
+I leave `PushOutcome` unchanged because a no-op sends nothing.

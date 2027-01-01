@@ -596,7 +596,10 @@ RESULT
   Refused -> PushRefused (message has the remote's words); report to the human
   unknown -> Unknown (push_unknown; a kept staging dir is in detail.scene when
              given); do not retry, gc or rm; `daemon status` lists it as UnknownPush
-  nothing new -> NoCommit (not a failure)
+  Equal   -> ok, data.status = \"noop\" (exit 0, nothing sent)
+  no chain or chain behind origin -> NoCommit (exit 1)
+  CheckoutCommits in data.warnings lists the count and up to five SHAs
+  on the checkout branch outside the chain. Only the publish chain is pushed.
   unknown repo -> NoSuchRepo
 
 ORIGIN MOVED (repos that need no confirmation)

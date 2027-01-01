@@ -490,7 +490,9 @@ fn push_false_leaves_chain_local() {
     assert_eq!(fx.origin_head("tool", "main"), p.commit.as_str());
     assert_eq!(fx.read_ref("tool", ANCHOR).unwrap(), p.commit.as_str());
     assert_eq!(fx.read_ref("tool", TRACK).unwrap(), p.commit.as_str());
-    // Nothing leads any more: NoCommit.
+    // Nothing leads any more. The CLI can distinguish this from Behind
+    // without recording a second Pushed or parsing the human message.
+    calls(&fx);
     let e = push(
         fx.git_of("tool"),
         &cfg,
@@ -500,6 +502,10 @@ fn push_false_leaves_chain_local() {
     )
     .unwrap_err();
     assert_eq!(e.code, Code::NoCommit);
+    let detail = e.detail.unwrap();
+    assert_eq!(detail["state"], "Equal");
+    assert_eq!(detail["chain_top"], p.commit.as_str());
+    assert_eq!(ran(&calls(&fx), "push"), 0);
 }
 
 #[test]

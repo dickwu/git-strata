@@ -27,6 +27,8 @@ record edits and `git-strata publish` to create one commit per participating
 repo. I can publish a session repeatedly or combine several sessions.
 `git-strata push REPO` pushes only the publish chain. A commit I make
 directly on the main checkout's branch would stay outside that chain.
+I treat `data.status: "noop"` as a successful push with nothing sent.
+I report any `CheckoutCommits` warning to the human and leave the checkout alone.
 
 This file is the short path. Read the linked files when you hit their topic:
 

@@ -89,11 +89,37 @@ pub fn push(ctx: &Ctx, repo: &str) -> Result<Envelope> {
         }
     }
     // Review H2: the daemon pushes only the chain top shown here.
-    let data = ctx.call(
+    let reply = ctx.call(
         "push",
         json!({ "repo": name.as_str(), "shown": shown }),
         Kind::Write,
-    )?;
+    );
+    // Old and new daemons both distinguish Equal from Absent, Behind and
+    // Diverged. Never infer success from a local read or an error message.
+    let data = match reply {
+        Ok(data) => data,
+        Err(e)
+            if e.code == Code::NoCommit
+                && e.detail.as_ref().is_some_and(|d| d["state"] == "Equal") =>
+        {
+            let detail = e.detail.unwrap();
+            let mut data = json!({"status":"noop", "repo":name, "branch":detail["branch"]});
+            if let Some(top) = detail["chain_top"]
+                .as_str()
+                .or_else(|| shown.as_ref().map(|c| c.as_str()))
+            {
+                data["commit"] = json!(top);
+            }
+            add_checkout_warning(config.as_ref(), &name, &mut data);
+            return Ok(Envelope::ok(data));
+        }
+        Err(e) if matches!(e.code, Code::NoCommit | Code::PushRefused) => {
+            let mut data = json!({});
+            add_checkout_warning(config.as_ref(), &name, &mut data);
+            return Ok(Envelope::err_with(e, data));
+        }
+        Err(e) => return Err(e),
+    };
     let outcome = data.get("push").cloned().unwrap_or(Value::Null);
     // Publish.md D2a: a headless push may have replayed the chain first.
     let mut shown_data = outcome.clone();
@@ -111,7 +137,34 @@ pub fn push(ctx: &Ctx, repo: &str) -> Result<Envelope> {
             }
         }
     }
+    add_checkout_warning(config.as_ref(), &name, &mut shown_data);
     Ok(outcome_result(&name, &outcome, shown_data))
+}
+
+fn add_checkout_warning(config: Option<&Config>, name: &RepoName, data: &mut Value) {
+    let Some(data) = data.as_object_mut() else {
+        return;
+    };
+    let Some(rc) = config.and_then(|c| c.repos.get(name)) else {
+        return;
+    };
+    let Ok(git) = Git::open(&rc.path) else { return };
+    let top = data
+        .get("commit")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .or_else(|| {
+            // A refusal or an older daemon's Equal has no reported tip.
+            let chain = strata_deps::publish_chain(&git, &rc.publish.branch).ok()??;
+            show::checkout_base(&chain).cloned()
+        });
+    if let Some(warning) = top.and_then(|top| show::checkout_warning(&git, &top))
+        && let Some(warnings) = data
+            .entry("warnings")
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+    {
+        warnings.push(warning);
+    }
 }
 
 // ---- config relax --------------------------------------------------------

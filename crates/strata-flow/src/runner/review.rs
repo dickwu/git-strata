@@ -23,7 +23,7 @@ use strata_handoff::{
 use strata_types::{RunId, SessionId};
 
 use super::{Acquired, Attempted, Runner, StepFailure, dir_label, exit_code, record_mut, strict};
-use crate::envelope::{HumanGate, Judged, StepError, judge, parse_envelope};
+use crate::envelope::{HumanGate, Judged, StepError, judge, step_envelope};
 use crate::exec::{self, RunLog};
 use crate::run::{
     ActionRequired, LockRecord, LockScope, LockState, Phase, Wait, directory, timestamp,
@@ -172,7 +172,7 @@ impl Runner<'_, '_> {
             record.attempts = attempt;
             record.started.get_or_insert(started);
             record.reason = None;
-            record.exit = None;
+            record.set_exit(None);
             record.error = None;
             record.ended = None;
             if let Some((lock, lease_id)) = step_lock {
@@ -595,7 +595,7 @@ impl Runner<'_, '_> {
         }
         let protected = strict::protected(self.flow, index);
         let exit = exit_code(&outcome);
-        let envelope = parse_envelope(&outcome.stdout_tail);
+        let envelope = step_envelope(&outcome.stdout_tail, &prepared.spec.env);
         let judged = judge(
             &outcome,
             envelope.as_ref(),
@@ -604,7 +604,8 @@ impl Runner<'_, '_> {
         );
         if protected
             && !fix
-            && let Some(result) = self.check_command_inputs(index, attempt, &outcome, &judged)?
+            && let Some(result) =
+                self.check_command_inputs(index, attempt, &outcome, &judged, &prepared.spec.env)?
         {
             return Ok(Ran::Over(result));
         }
@@ -619,7 +620,7 @@ impl Runner<'_, '_> {
                         Phase::Pending
                     };
                     let record = record_mut(file, index, &step.name);
-                    record.exit = exit;
+                    record.set_exit(outcome.exit);
                     record.reason = Some("interrupted".into());
                 })?;
                 Ok(Ran::Over(Attempted::Settled))
@@ -653,7 +654,7 @@ impl Runner<'_, '_> {
                     file.cursor.pgid = None;
                     let record = record_mut(file, index, &step.name);
                     record.status = StepStatus::Failed;
-                    record.exit = exit;
+                    record.set_exit(outcome.exit);
                     record.error = Some(error);
                     record.reason = Some("corrupt".into());
                 })?;
@@ -661,7 +662,7 @@ impl Runner<'_, '_> {
             }
             Judged::Failed { reason, error } => {
                 let failure = StepFailure { reason, error };
-                self.record_failure(index, attempt, &failure, exit)?;
+                self.record_failure(index, attempt, &failure, outcome.exit)?;
                 Ok(Ran::Over(Attempted::Failed(failure)))
             }
             Judged::Exited { .. } => {

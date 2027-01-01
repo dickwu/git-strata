@@ -569,6 +569,8 @@ pub struct WebhookEmitParams {
     #[serde(default)]
     pub verdict: Option<strata_notify::VerdictBrief>,
     #[serde(default)]
+    pub diagnostics: Option<strata_types::FlowDiagnostics>,
+    #[serde(default)]
     pub handoff_manifest: Option<String>,
     #[serde(default)]
     pub summary: Option<String>,

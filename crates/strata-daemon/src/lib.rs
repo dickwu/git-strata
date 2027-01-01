@@ -226,6 +226,7 @@ pub fn install_path_for_home(home: &Path) -> String {
 /// `publish.validate_group`: `publish_prepare` accepts `validate_group`.
 /// `memory.read.v1`: `memory_resolve` verifies the active session's editions.
 /// `memory.strict.v1`: `publish_prepare` accepts an optional `memory_run`.
+/// `webhook.flow_diagnostics`: `webhook_emit` accepts a stopped flow's diagnostics.
 pub const FEATURES: &[&str] = &[
     "new.agent",
     "session.mark",
@@ -281,6 +282,7 @@ pub const FEATURES: &[&str] = &[
     "publish.validate_group",
     "memory.read.v1",
     "memory.strict.v1",
+    "webhook.flow_diagnostics",
 ];
 
 /// The launchd label of the agent.

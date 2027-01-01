@@ -13,11 +13,11 @@ use strata_handoff::{
     ReviewRequest, ReviewTarget, ReviewVerdict, ReviewVerdictStatus, StepStatus, Workspace,
     io_error,
 };
-use strata_types::{Code, PlanId, RepoName, SessionId, StrataError};
+use strata_types::{Code, FlowDiagnostics, PlanId, RepoName, SessionId, StrataError};
 
 use super::{Attempted, CompletedStrict, Runner, StepFailure, record_mut};
 use crate::envelope::{HumanGate, Judged, StepError};
-use crate::exec::Outcome;
+use crate::exec::{Exit, Outcome};
 use crate::run::{
     ActionRequired, Cursor, Evidence, LockScope, Phase, RunFile, Wait, corrupt, timestamp,
 };
@@ -107,6 +107,7 @@ pub(super) fn check_progress(flow: &Flow, file: &RunFile) -> Result<()> {
                 && r.status == StepStatus::Ok
                 && r.attempts > 0
                 && r.error.is_none()
+                && r.signal.is_none()
                 && r.evidence.as_ref() == Some(evidence)
                 && (i >= strict.review_index() || r.exit == Some(0))
         }) {
@@ -255,6 +256,69 @@ fn drift() -> StrataError {
         .with_detail(json!({"reason":"candidate_changed"}))
 }
 
+fn changed_inputs(
+    error: &StrataError,
+    file: &RunFile,
+    env: Option<&BTreeMap<String, String>>,
+) -> FlowDiagnostics {
+    let mut d = FlowDiagnostics::default();
+    let Some(detail) = &error.detail else {
+        return d;
+    };
+    let mut budget = 4096;
+    for path in detail["changed_paths"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(detail.get("path"))
+        .filter_map(|v| v.as_str())
+        .filter(|p| !std::path::Path::new(p).is_absolute())
+        .take(20)
+    {
+        let mut values = file
+            .vars
+            .values()
+            .chain(env.into_iter().flat_map(crate::envelope::private_values));
+        let path = if values.any(|v| {
+            !v.is_empty()
+                && (path.split('/').any(|part| part == v) || (v.len() >= 4 && path.contains(v)))
+        }) {
+            "[redacted]".to_owned()
+        } else {
+            strata_types::redact::path(&crate::clean_text(path))
+        };
+        if path.len() > budget {
+            break;
+        }
+        budget -= path.len();
+        d.changed_paths.push(path);
+    }
+    d.changed_path_count = detail["changed_path_count"]
+        .as_u64()
+        .map(|n| n as usize)
+        .or_else(|| (!d.changed_paths.is_empty()).then_some(d.changed_paths.len()));
+    d
+}
+
+pub(super) fn change_summary(d: &FlowDiagnostics, exit: Option<Exit>) -> String {
+    let mut summary = String::from("Candidate inputs changed");
+    match exit {
+        Some(Exit::Code(n)) => summary.push_str(&format!(" (exit {n})")),
+        Some(Exit::Signal(n)) => summary.push_str(&format!(" (signal {n})")),
+        None => {}
+    }
+    summary.push_str(". Write generated files to $STRATA_FLOW_OUTPUT_DIR.");
+    if let Some(count) = d.changed_path_count {
+        let paths = d.changed_paths.join(", ");
+        if count == 1 {
+            summary.push_str(&format!(" The changed path is {paths}."));
+        } else {
+            summary.push_str(&format!(" The {count} changed paths include {paths}."));
+        }
+    }
+    summary
+}
+
 impl Runner<'_, '_> {
     pub(super) fn candidate_root(&self, version: &CandidateVersion) -> PathBuf {
         candidate_root(&self.context.layout, version)
@@ -397,7 +461,7 @@ impl Runner<'_, '_> {
             for record in &mut file.steps {
                 record.evidence = None;
                 record.status = StepStatus::Pending;
-                record.exit = None;
+                record.set_exit(None);
                 record.reason = Some("invalidated".into());
                 record.ended = None;
                 record.error = None;
@@ -421,20 +485,33 @@ impl Runner<'_, '_> {
     /// A dirty command never earns a pass, including if it exited zero or
     /// left an approved verdict. Rebuild in a fresh directory. Park before
     /// running the command again: a persistent writer must not spin.
-    fn discard(&mut self, index: u8) -> Result<Attempted> {
+    fn discard(
+        &mut self,
+        index: u8,
+        error: StrataError,
+        exit: Option<Exit>,
+        env: Option<&BTreeMap<String, String>>,
+    ) -> Result<Attempted> {
         let round = self
             .file()
             .cursor
             .review_round
             .ok_or_else(|| corrupt("missing strict round"))?;
+        let mut diagnostics = changed_inputs(&error, self.file(), env);
+        diagnostics.plan_id = self
+            .file()
+            .evidence
+            .as_ref()
+            .map(|e| e.version.plan_id.clone());
+        let mut summary = change_summary(&diagnostics, exit);
+        summary.push_str(" Resume to rerun all required tests.");
         self.rewind_tests(round)?;
         let rebuilt = self.capture_plan();
-        let failure = rebuilt.as_ref().err().map(StepError::of_error);
-        let info = self.stop_info(
-            Some(index),
-            "candidate inputs changed; rerun all required tests".into(),
-            self.resume_action(),
-        );
+        let failure = StepError::of_error(rebuilt.as_ref().err().unwrap_or(&error));
+        let mut info = self.stop_info(Some(index), summary, self.resume_action());
+        info.diagnostics = Some(diagnostics);
+        let name = &self.flow.steps[usize::from(index) - 1].name;
+        let ended = timestamp(self.engine.clock.now());
         self.stop(
             RunState::Parked,
             Some(Reason::StepFailed),
@@ -443,11 +520,12 @@ impl Runner<'_, '_> {
             None,
             |file| {
                 file.evidence = rebuilt.ok();
-                if let Some(record) = file.steps.iter_mut().find(|r| r.index == index) {
-                    record.status = StepStatus::Failed;
-                    record.reason = Some("candidate_changed".into());
-                    record.error = failure;
-                }
+                let record = record_mut(file, index, name);
+                record.status = StepStatus::Failed;
+                record.reason = Some("candidate_changed".into());
+                record.set_exit(exit);
+                record.ended = Some(ended);
+                record.error = Some(failure);
             },
         )?;
         Ok(Attempted::Settled)
@@ -459,6 +537,7 @@ impl Runner<'_, '_> {
         attempt: u32,
         outcome: &Outcome,
         judged: &Judged,
+        env: &BTreeMap<String, String>,
     ) -> Result<Option<Attempted>> {
         if matches!(
             judged,
@@ -478,11 +557,16 @@ impl Runner<'_, '_> {
             .evidence
             .clone()
             .ok_or_else(|| corrupt("missing candidate"))?;
-        if outcome.group_left
-            || outcome.pipes_open
-            || self.verify_inputs(&evidence.version).is_err()
-        {
-            return self.discard(index).map(Some);
+        let changed = self.verify_inputs(&evidence.version).err();
+        if outcome.group_left || outcome.pipes_open || changed.is_some() {
+            return self
+                .discard(
+                    index,
+                    changed.unwrap_or_else(drift),
+                    outcome.exit,
+                    Some(env),
+                )
+                .map(Some);
         }
         if self.flow.steps[usize::from(index) - 1]
             .review_loop
@@ -563,15 +647,15 @@ impl Runner<'_, '_> {
                     .map(Some);
             }
         };
-        if self.verify_inputs(&evidence.version).is_err() {
+        if let Err(error) = self.verify_inputs(&evidence.version) {
             if state != PlanState::Ready {
                 // A delivered repo must keep its claim even if its local
                 // review directory was removed during recovery.
                 return self
-                    .strict_failure(index, attempt, "candidate_changed", drift())
+                    .strict_failure(index, attempt, "candidate_changed", error)
                     .map(Some);
             }
-            return self.discard(index).map(Some);
+            return self.discard(index, error, None, None).map(Some);
         }
         if publish {
             if !self.recorded_review(&evidence, ReviewVerdictStatus::Approved) {
@@ -636,6 +720,7 @@ impl Runner<'_, '_> {
                     file.cursor.phase = Phase::Pending;
                     let record = record_mut(file, index, &step.name);
                     record.status = StepStatus::Failed;
+                    record.set_exit(None);
                     record.reason = Some(reason.into());
                     record.error = Some(StepError::of_error(&error));
                 },
@@ -643,12 +728,23 @@ impl Runner<'_, '_> {
             return Ok(Attempted::Settled);
         }
         let mut reported = StepError::of_error(&error);
+        if reason == "candidate_changed" {
+            reported.message = crate::envelope::Message::Candidate(Box::new(changed_inputs(
+                &error,
+                self.file(),
+                None,
+            )));
+        }
         if error.code == Code::CheckFailed
             && let Some(detail) = error.detail
         {
             reported.detail = serde_json::from_value(detail).ok();
         }
-        let exit = reported.detail.as_ref().and_then(|d| d.exit_code);
+        let exit = reported.detail.as_ref().and_then(|d| {
+            d.exit_code
+                .map(Exit::Code)
+                .or_else(|| d.signal.map(Exit::Signal))
+        });
         if let Ok((_, log)) = self.step_files(index, step, attempt) {
             log.separator(&format!(
                 "{} attempt {attempt} {reason} ({})",
@@ -687,6 +783,7 @@ impl Runner<'_, '_> {
             r.status = StepStatus::Pending;
             r.reason = None;
             r.error = None;
+            r.set_exit(None);
             r.ended = None;
             r.started.get_or_insert(started);
         })?;
