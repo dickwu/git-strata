@@ -1292,6 +1292,8 @@ billing-api `.env` and front `.env.local`.
   eligible seeds into the private check directory, using the candidate's
   tracked files and ignore rules. I cap each check seed at 16 MiB and
   reject escaping links, chains of links and paths into `.git`.
+  I can traverse a directory created for another seed, but I cannot
+  use that directory itself as the target of a seed file link.
   I skip missing sources. I reject edits and replacements during copying
   even when an editor preserves the file size and modification time.
   I use only trusted checks because they can read local settings. I can
@@ -1528,8 +1530,10 @@ For `flow.parked` and `flow.failed` I can read the step reason, exit code
 or signal, plan ID, local log path and changed input paths in the
 [webhook body](skills/git-strata/reference.md#outbound-webhooks). For
 `CheckFailed` I mask credentials in the command and output before saving
-the failure and sending a shorter excerpt. I omit the first line of an
-older daemon's full output tail because it may start inside a credential.
+the failure and sending a shorter excerpt. I keep quoted values masked
+across lines even when their labels scroll out of the output buffer.
+I omit the first line of an older daemon's full output tail because it
+may start inside a credential.
 I still keep sensitive data out of check output because unlabelled values
 can escape detection.
 
@@ -1584,8 +1588,10 @@ Send build outputs to `$STRATA_FLOW_OUTPUT_DIR`. The reviewer passes
 source session and starts a new plan with all tests due again.
 
 When a command changes a candidate, I check `error.detail.changed_paths`
-and `changed_path_count`. I still get `exit_code` or `signal` when
-`candidate_changed` takes priority. For example, if TypeScript exits 2
+and `changed_path_count`. On resume I may see `[redacted]` for the
+names if the original step used inherited environment values.
+I still get `exit_code` or `signal` when `candidate_changed` takes priority.
+For example, if TypeScript exits 2
 and writes `tsconfig.tsbuildinfo`, I fix the type errors and direct
 `--tsBuildInfoFile` to `"$STRATA_FLOW_OUTPUT_DIR/tsconfig.tsbuildinfo"`
 before resuming. I rerun all required tests on the new candidate.

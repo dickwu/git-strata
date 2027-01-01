@@ -44,38 +44,25 @@ pub(crate) fn tail(bytes: &[u8]) -> String {
 }
 
 /// Drain the pipe without accumulating a build's entire output in memory.
-fn read_tail(mut stream: impl Read) -> std::io::Result<(Vec<u8>, bool)> {
-    let mut out = Vec::with_capacity(2 * CHECK_OUTPUT_TAIL + 1);
-    let mut discarded = false;
+fn read_tail(mut stream: impl Read) -> std::io::Result<(Vec<u8>, redact::CheckOutputMask)> {
+    let mut out = Vec::with_capacity(2 * CHECK_OUTPUT_TAIL);
+    let mut mask = redact::CheckOutputMask::default();
     loop {
-        let n = stream
-            .by_ref()
-            .take(CHECK_OUTPUT_TAIL as u64)
-            .read_to_end(&mut out)?;
-        if n < CHECK_OUTPUT_TAIL {
-            return Ok((out, discarded));
+        let room = 2 * CHECK_OUTPUT_TAIL - out.len();
+        let n = stream.by_ref().take(room as u64).read_to_end(&mut out)?;
+        if n < room {
+            return Ok((out, mask));
         }
-        // Even at exact block boundaries tail() needs to distinguish a
-        // truncated prefix from a stream that began on an invalid byte.
-        if out.len() > CHECK_OUTPUT_TAIL {
-            out.drain(..out.len() - CHECK_OUTPUT_TAIL - 1);
-            discarded = true;
-        }
+        // Keep the last block plus a byte for UTF-8 alignment. Process the
+        // discarded prefix so a quote or label can span the moving boundary.
+        let prefix = &out[..CHECK_OUTPUT_TAIL - 1];
+        let cut = prefix
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(prefix.len(), |i| i + 1);
+        mask.discard(&out[..cut]);
+        out.drain(..cut);
     }
-}
-
-fn check_output((bytes, discarded): (Vec<u8>, bool)) -> String {
-    // A lost prefix may contain the only credential label on a long line.
-    // Classify complete lines first, then apply the final UTF-8 byte budget.
-    let safe = redact::diagnostic(&String::from_utf8_lossy(&bytes));
-    let complete = if discarded {
-        safe.split_once('\n')
-            .map_or("[redacted]", |(_, rest)| rest)
-            .to_owned()
-    } else {
-        safe
-    };
-    redact::bound_check_output(complete)
 }
 
 /// The environment of every check, wherever it runs.
@@ -117,11 +104,11 @@ fn run_one(
     let out = read_tail(reader);
     let status = child.wait()?;
     use std::os::unix::process::ExitStatusExt;
-    let out = out?;
+    let (bytes, mask) = out?;
     let output = if status.success() {
         String::new()
     } else {
-        check_output(out)
+        mask.finish(&bytes)
     };
     Ok((status.code(), status.signal(), output))
 }
@@ -251,6 +238,19 @@ pub(crate) fn remove_staged_layout(staged: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_quoted_value_stays_private_when_its_label_falls_out_of_the_tail() {
+        let output = format!(
+            "PASSWORD=\"{}\ncontinued-canary\"\nfinal diagnostic\n",
+            "first line\n".repeat(3000)
+        );
+        let (bytes, mask) = read_tail(output.as_bytes()).unwrap();
+        let text = mask.finish(&bytes);
+        assert!(!text.contains("continued-canary"));
+        assert!(text.ends_with("final diagnostic\n"));
+        assert!(text.len() <= CHECK_OUTPUT_TAIL);
+    }
 
     #[test]
     fn check_tail_is_byte_bounded_even_after_lossy_decoding() {

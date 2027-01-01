@@ -984,6 +984,8 @@ error detail and raw messages out of the event. I use the same
 `redact` credential rules for process arguments and diagnostic text. I
 strip terminal escapes before matching sensitive words and mask a value
 on the next line when its credential label stands alone.
+I use `redact::CheckOutputMask` to carry quote and continuation state
+across discarded check output without retaining the original value.
 I keep compiler locations such as `src/token.ts(12,3)` visible. I use
 `redact::CHECK_OUTPUT_TAIL` for the 8 KiB limit in the publisher, the RPC
 client and the flow runner. Older daemons could drop up to three bytes

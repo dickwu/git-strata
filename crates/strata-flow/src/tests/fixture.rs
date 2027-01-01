@@ -426,17 +426,17 @@ impl Host for FakeHost {
     fn verify_candidate(&mut self, root: &Path, version: &CandidateVersion) -> Result<()> {
         for (repo, v) in &version.repos {
             let file = root.join("inputs/src").join(repo.as_str()).join("file");
-            let value = fs::read_to_string(file).unwrap_or_default();
+            let value = fs::read_to_string(&file).unwrap_or_default();
             if value.len() != 1
                 || !matches!(value.as_str(), "a" | "b" | "c")
                 || tree(&value) != v.tree
                 || inputs(&value) != version.inputs
             {
-                return Err(
-                    StrataError::new(Code::Drift, "candidate changed").with_detail(
-                        json!({"reason":"candidate_changed", "path":format!("src/{repo}/file")}),
-                    ),
-                );
+                // Filesystem errors can also name the path in their message.
+                let message = format!("{}: candidate changed", file.display());
+                return Err(StrataError::new(Code::Drift, message).with_detail(
+                    json!({"reason":"candidate_changed", "path":format!("src/{repo}/file")}),
+                ));
             }
         }
         Ok(())

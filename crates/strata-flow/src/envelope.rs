@@ -121,7 +121,7 @@ pub fn parse_envelope(stdout_tail: &[u8]) -> Option<Envelope> {
                 code,
                 reason: text("reason").filter(|r| snake_word(r)).map(str::to_owned),
                 command: text("command").filter(|c| label(c)).map(str::to_owned),
-                no_commit_after_human: code == Some(Code::NoCommit) && no_change(detail),
+                no_commit_after_human: code == Some(Code::NoCommit) && no_change(detail, &data),
                 private_reason: false,
                 message: match check {
                     Some(c) => Message::Check(Box::new(c)),
@@ -137,7 +137,25 @@ pub fn parse_envelope(stdout_tail: &[u8]) -> Option<Envelope> {
 // Legacy publishes can omit detail. Once a child supplies a diagnostic,
 // require positive evidence: a nested flow_step_failed also has no branch
 // or repo, but its outer NoCommit is still a failure.
-fn no_change(detail: Option<&Value>) -> bool {
+fn no_change(detail: Option<&Value>, data: &Value) -> bool {
+    // A multi-repo publish keeps the error of the repo that stopped it.
+    // Its unchanged base says nothing about the other repos' deliveries.
+    for report in detail.into_iter().chain([data]) {
+        for (key, field) in [
+            ("already_published", "push"),
+            ("published_before", "push"),
+            ("pushes", "outcome"),
+        ] {
+            if let Some(entries) = report[key].as_array()
+                && entries.iter().any(|entry| {
+                    let push = &entry[field];
+                    !entry["stopped"].is_null() || (!push.is_null() && push["kind"] != "Pushed")
+                })
+            {
+                return false;
+            }
+        }
+    }
     let Some(d) = detail.filter(|v| !v.is_null()) else {
         return true;
     };

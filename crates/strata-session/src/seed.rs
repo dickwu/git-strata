@@ -235,10 +235,23 @@ fn plan(
     if links.is_empty() {
         return Ok(plan);
     }
+    // A nested seed creates real parent directories before checks start.
+    // They can be traversed, but cannot be the file at the end of a link.
+    let parents: BTreeSet<_> = plan
+        .iter()
+        .flat_map(|(p, _)| ancestors(p))
+        .map(|p| key(&p))
+        .collect();
     let mut safe = Vec::with_capacity(plan.len());
     for (p, attrs) in plan {
         if let FileKind::Symlink { target } = &attrs.kind
-            && !check_link(base, &p, target, &|q| links.contains(&key(q)))?
+            && !check_link(
+                base,
+                &p,
+                target,
+                &|q| links.contains(&key(q)),
+                &|q| parents.contains(&key(q)),
+            )?
         {
             if explicit {
                 return Err(StrataError::new(
@@ -314,7 +327,13 @@ fn git_metadata(p: &RepoPath) -> bool {
 
 /// A link can go up from its own parent, but never above the repo or
 /// through a second link in the candidate. Do not resolve it on the host.
-fn check_link(dir: &Path, path: &RepoPath, target: &Path, planned_link: &dyn Fn(&RepoPath) -> bool) -> Result<bool> {
+fn check_link(
+    dir: &Path,
+    path: &RepoPath,
+    target: &Path,
+    planned_link: &dyn Fn(&RepoPath) -> bool,
+    planned_dir: &dyn Fn(&RepoPath) -> bool,
+) -> Result<bool> {
     let safe = |at: &Path, directory: bool| {
         let Ok(p) = RepoPath::try_from(at.to_string_lossy().into_owned()) else {
             return Ok(false);
@@ -328,7 +347,7 @@ fn check_link(dir: &Path, path: &RepoPath, target: &Path, planned_link: &dyn Fn(
             } else {
                 a.kind == FileKind::File
             }),
-            Err(e) if e.code == Code::NoSuchPath => Ok(!directory),
+            Err(e) if e.code == Code::NoSuchPath => Ok(directory == planned_dir(&p)),
             Err(e) if e.code == Code::NotDirectory => Ok(false),
             Err(e) => Err(e),
         }

@@ -781,6 +781,24 @@ fn failure_projection_masks_values_and_uses_only_the_selected_check_fields() {
 }
 
 #[test]
+fn a_child_signal_takes_priority_over_the_check_exit_in_its_last_envelope() {
+    let mut h = Harness::new();
+    let reply = json!({"ok":false, "data":null, "error":{
+        "code":"CheckFailed", "message":"failed",
+        "detail":{"command":"tsc --noEmit", "exit_code":2}
+    }});
+    let script = format!("echo '{reply}'; kill -TERM $$");
+    let f = flow(json!({}), json!([{"name":"check","run":script}]));
+    let file = h.start(&f).unwrap();
+    assert_eq!(file.state, RunState::Failed);
+    assert_eq!(file.steps[0].signal, Some(libc::SIGTERM));
+    let d = h.notifier.sent[0].diagnostics.as_ref().unwrap();
+    assert_eq!(d.signal, Some(libc::SIGTERM));
+    assert_eq!(d.exit_code, None);
+    assert_eq!(d.error.as_ref().unwrap().code, "CheckFailed");
+}
+
+#[test]
 fn flow_diagnostics_never_echo_private_reason_values_or_clipped_credentials() {
     for reason in ["env_canary", "var_canary", "ghp_canary"] {
         let mut h = Harness::new();

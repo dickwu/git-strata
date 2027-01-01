@@ -114,7 +114,10 @@ fn old_daemon_check_diagnostics_are_masked_even_inside_a_cleanup_failure() {
 
 #[test]
 fn check_errors_mask_each_field_and_the_partial_line_of_a_legacy_tail() {
-    let suffix = "clipped-canary\nPASSWORD=other-canary\nuseful diagnostic\n";
+    let suffix = concat!(
+        "clipped-canary\nPASSWORD=other-canary\n",
+        "--token 'first-canary\ncontinued-canary'\nuseful diagnostic\n",
+    );
     let tail = format!("{}{suffix}", "x".repeat(8192 - suffix.len()));
     let check = json!({
         "code":"CheckFailed", "message":"Authorization: Bearer message-canary",

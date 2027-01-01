@@ -328,15 +328,28 @@ impl Runner<'_, '_> {
         candidate_root(&self.context.layout, version)
     }
 
-    // A pre-command verification on resume and a host-side publish gate
-    // have no prepared child. If rendering fails, omit private details.
-    fn diagnostic_env(&mut self, index: u8) -> Option<BTreeMap<String, String>> {
+    // An earlier child may have inherited different values, even when the
+    // same names still resolve. Only saved bindings can explain old paths.
+    fn prior_input_env(&self, index: u8) -> Option<BTreeMap<String, String>> {
         let step = &self.flow.steps[usize::from(index) - 1];
-        let review = step
-            .review_loop
-            .as_ref()
-            .map(|r| super::review::inner_step(step, &r.review));
-        let step = review.as_ref().unwrap_or(step);
+        let mut env = self.flow.env.clone();
+        env.extend(step.env.clone());
+        if let Some(review) = &step.review_loop {
+            env.extend(review.review.env.clone());
+        }
+        let inherited = std::cell::Cell::new(false);
+        for value in env.values_mut() {
+            *value = crate::template::render_env(value, &self.file().vars, &|_| {
+                inherited.set(true);
+                None
+            })
+            .ok()?;
+        }
+        (!inherited.get()).then_some(env)
+    }
+
+    // The publish gate is running now, through the host rather than a child.
+    fn publish_env(&mut self, index: u8, step: &Step) -> Option<BTreeMap<String, String>> {
         if self.flow.env.is_empty() && step.env.is_empty() {
             return Some(BTreeMap::new());
         }
@@ -527,7 +540,12 @@ impl Runner<'_, '_> {
         summary.push_str(" Resume to rerun all required tests.");
         self.rewind_tests(round)?;
         let rebuilt = self.capture_plan();
-        let failure = StepError::of_error(rebuilt.as_ref().err().unwrap_or(&error));
+        let mut failure = StepError::of_error(rebuilt.as_ref().err().unwrap_or(&error));
+        if rebuilt.is_ok() {
+            // A filesystem error can repeat the unfiltered absolute path.
+            // Only the bounded, masked path list belongs in the notice.
+            failure.message = crate::envelope::Message::Text(drift().message);
+        }
         let mut info = self.stop_info(Some(index), summary, self.resume_action());
         info.diagnostics = Some(diagnostics);
         let name = &self.flow.steps[usize::from(index) - 1].name;
@@ -675,7 +693,7 @@ impl Runner<'_, '_> {
                     .strict_failure(index, attempt, "candidate_changed", error)
                     .map(Some);
             }
-            let env = self.diagnostic_env(index);
+            let env = self.prior_input_env(index);
             return self.discard(index, error, None, env.as_ref()).map(Some);
         }
         if publish {
@@ -750,7 +768,7 @@ impl Runner<'_, '_> {
         }
         let mut reported = StepError::of_error(&error);
         if reason == "candidate_changed" {
-            let env = self.diagnostic_env(index);
+            let env = self.prior_input_env(index);
             reported.message = crate::envelope::Message::Candidate(Box::new(changed_inputs(
                 &error,
                 self.file(),
@@ -764,7 +782,7 @@ impl Runner<'_, '_> {
             // A publish gate runs through the host, without the ordinary
             // child envelope. Apply the same masking before saving or logging.
             if let Some(check) = &mut reported.detail {
-                match self.diagnostic_env(index) {
+                match self.publish_env(index, step) {
                     Some(env) => check.mask_values(
                         crate::envelope::private_values(&env).chain(self.file().vars.values()),
                     ),

@@ -1391,6 +1391,9 @@ terminal: steps get stdin `/dev/null`, so a gated command (`publish`, `push`,
   `error.detail`. I also report the failed step's `step_error` and
   `step_reason` on a park. I can read the check diagnostics later in
   `flow status` at `runs[].steps[].error.detail`.
+  After `flow resume RUN_ID --abort` I see `cause: "aborted"` with null
+  `exit`, `step_reason` and `step_error`. I use `flow status` to inspect
+  the check that parked the run.
   For `candidate_changed` I report the failed command's step and plan
   in `error.detail`. I keep `data.step` and `data.plan_id` for resuming.
   I check `changed_paths`, `changed_path_count`, `exit_code` or `signal`

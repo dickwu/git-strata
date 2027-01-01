@@ -324,6 +324,32 @@ fn check_seeds_detect_replacement_or_edit_even_with_the_original_size_and_mtime(
 }
 
 #[test]
+fn check_seeds_detect_a_path_replaced_after_the_descriptor_was_copied() {
+    let fx = Fx::with(&["tool"]);
+    let (st, _) = staged(&fx, &["tool"]);
+    let mut cfg = cfg_with(&fx, &["true".into()]);
+    cfg.seed_files = Some(rps(&[".DS_Store"]));
+    let source = fx.main("tool").join(".DS_Store");
+    let copy = st.worktree.join(".DS_Store");
+    fs::write(&source, "before").unwrap();
+    let original = fs::metadata(&source).unwrap().modified().unwrap();
+    strata_apfs::seams::set_before_open(Some(Box::new(move |_, name| {
+        if name == ".DS_Store" && fs::read(&copy).is_ok_and(|bytes| bytes == b"before") {
+            let replacement = source.with_file_name("replacement");
+            fs::write(&replacement, "edited").unwrap();
+            fs::File::open(&replacement).unwrap().set_modified(original).unwrap();
+            fs::rename(replacement, &source).unwrap();
+        }
+    })));
+    let result = strata_session::seed_for_checks(&cfg, fx.git_of("tool"), &st.worktree, &st.tree);
+    strata_apfs::seams::set_before_open(None);
+    let error = result.unwrap_err();
+    assert_eq!(error.code, Code::Drift);
+    assert_eq!(reason(&error), Some("seed_changed"));
+    assert_eq!(fs::read(fx.main("tool").join(".DS_Store")).unwrap(), b"edited");
+}
+
+#[test]
 fn check_seed_links_can_backtrack_over_a_real_directory_but_never_a_link_or_git() {
     let fx = Fx::with(&["tool"]);
     let (st, _) = staged(&fx, &["tool"]);
@@ -351,6 +377,45 @@ fn check_seed_links_can_backtrack_over_a_real_directory_but_never_a_link_or_git(
         fs::read(st.worktree.join(".DS_Store")).unwrap(),
         fs::read(st.worktree.join(".gitignore")).unwrap()
     );
+}
+
+#[test]
+fn check_seed_backtracking_uses_the_directories_the_copy_will_create() {
+    let fx = Fx::with(&["tool"]);
+    let main = fx.main("tool");
+    let (st, _) = staged(&fx, &["tool"]);
+    let mut cfg = cfg_with(&fx, &["true".into()]);
+    cfg.seed_files = Some(rps(&[".DS_Store", "generated/.DS_Store"]));
+    fx.sb.write(&main, "generated/.DS_Store", b"settings\n");
+    let link = main.join(".DS_Store");
+    symlink("generated/../src/index.ts", &link).unwrap();
+    for _ in 0..2 {
+        strata_session::seed_for_checks(&cfg, fx.git_of("tool"), &st.worktree, &st.tree).unwrap();
+        assert_eq!(
+            fs::read(st.worktree.join(".DS_Store")).unwrap(),
+            fs::read(st.worktree.join("src/index.ts")).unwrap()
+        );
+        fs::remove_file(st.worktree.join(".DS_Store")).unwrap();
+        fs::remove_file(st.worktree.join("generated/.DS_Store")).unwrap();
+        fs::remove_dir(st.worktree.join("generated")).unwrap();
+        cfg.seed_files.as_mut().unwrap().reverse();
+    }
+}
+
+#[test]
+fn check_seed_link_cannot_target_a_directory_created_by_another_seed() {
+    let fx = Fx::with(&["tool"]);
+    let main = fx.main("tool");
+    let (st, _) = staged(&fx, &["tool"]);
+    let mut cfg = cfg_with(&fx, &["true".into()]);
+    cfg.seed_files = Some(rps(&[".DS_Store", "generated/.DS_Store"]));
+    fx.sb.write(&main, "generated/.DS_Store", b"settings\n");
+    symlink("generated", main.join(".DS_Store")).unwrap();
+    let error = strata_session::seed_for_checks(&cfg, fx.git_of("tool"), &st.worktree, &st.tree)
+        .unwrap_err();
+    assert_eq!(reason(&error), Some("unsafe_seed_link"));
+    assert!(!st.worktree.join(".DS_Store").is_symlink());
+    assert!(!st.worktree.join("generated").exists());
 }
 
 #[test]

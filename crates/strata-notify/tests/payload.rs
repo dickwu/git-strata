@@ -170,7 +170,7 @@ fn stopped_events_mask_credential_shaped_labels_and_paths_before_clipping() {
 fn stopped_events_mask_run_reasons_and_verdict_summaries_before_joining_lines() {
     let mut fields = example();
     fields.reason = Some("ghp_run_canary".into());
-    fields.summary = Some("PASSWORD=summary-canary\nuseful summary".into());
+    fields.summary = Some("PASSWORD=\"summary-canary\ncontinued-canary\"\nuseful summary".into());
     fields.verdict = Some(VerdictBrief {
         summary: Some("Authorization: Bearer verdict-canary\nuseful verdict".into()),
         ..review()
@@ -180,7 +180,7 @@ fn stopped_events_mask_run_reasons_and_verdict_summaries_before_joining_lines() 
         let body = build(&fields).unwrap();
         let value = checked(&body);
         assert!(!body.json.contains("canary"), "{}", body.json);
-        assert_eq!(value["summary"], "[redacted] useful summary");
+        assert_eq!(value["summary"], "[redacted] [redacted] useful summary");
         assert_eq!(value["verdict"]["summary"], "[redacted] useful verdict");
     }
 }

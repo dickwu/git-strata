@@ -201,6 +201,7 @@ pub fn path(input: &str) -> String {
 // not a credential label. A token in a path component still takes priority.
 fn source_location(word: &str) -> bool {
     let file = match word.split_once([':', '(']) {
+        Some((file, "")) if word.ends_with(':') && file.contains('/') => file,
         Some((file, location))
             if location.starts_with(|c: char| c.is_ascii_digit())
                 && location
@@ -221,25 +222,83 @@ fn source_location(word: &str) -> bool {
         })
 }
 
+// Only scan the masked part. An apostrophe in a diagnostic such as
+// "couldn't open" must not turn the rest of the log into a quoted value.
+fn open_quote(text: &str, mut quote: Option<char>) -> Option<char> {
+    let mut at_value = true;
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if quote == Some(ch) {
+            quote = None;
+        } else if ch == '\\' && quote != Some('\'') {
+            chars.next();
+        } else if quote.is_none() && at_value && matches!(ch, '\'' | '"') {
+            quote = Some(ch);
+        }
+        at_value = ch.is_whitespace() || matches!(ch, '=' | ':');
+    }
+    quote
+}
+
 /// Unlike argv, diagnostic text has no reliable argument boundaries. Suppress
 /// the rest of the line from the first sensitive word, before clipping.
 pub fn diagnostic(text: &str) -> String {
+    mask_lines(text, &mut CheckOutputMask::default())
+}
+
+/// Only the masking context survives when a check discards earlier bytes.
+/// No part of a credential needs to be saved to recognize its continuation.
+#[derive(Default)]
+pub struct CheckOutputMask {
+    partial_line: bool,
+    hide_next: bool,
+    quote: Option<char>,
+    short: &'static str,
+    private_block: bool,
+}
+
+impl CheckOutputMask {
+    /// Prefer complete lines. A longer line must stay hidden to its end.
+    pub fn discard(&mut self, prefix: &[u8]) {
+        mask_lines(&String::from_utf8_lossy(prefix), self);
+        self.partial_line = !prefix.ends_with(b"\n") && !prefix.ends_with(b"\r");
+    }
+
+    pub fn finish(mut self, bytes: &[u8]) -> String {
+        bound_check_output(mask_lines(&String::from_utf8_lossy(bytes), &mut self))
+    }
+}
+
+fn mask_lines(text: &str, state: &mut CheckOutputMask) -> String {
     let text = clean_text(text);
-    if text.contains("-----BEGIN ") || text.contains("-----END ") {
+    let begin = text.rfind("-----BEGIN ");
+    let end = text.rfind("-----END ");
+    if state.private_block || begin.is_some() || end.is_some() {
+        if begin.is_some() || end.is_some() {
+            state.private_block = begin > end;
+        }
         return "[redacted]".to_owned();
     }
     let mut out = String::new();
-    let mut hide_next = false;
+    let mut hide_next = state.hide_next;
+    let mut quote = state.quote;
+    let mut short = state.short;
     for line in text.lines() {
-        let mut hidden = hide_next && !line.trim().is_empty();
-        if hidden {
+        // A clipped line ends even at an immediate newline. In contrast, a
+        // standalone label still needs its value masked after blank lines.
+        let partial = std::mem::take(&mut state.partial_line);
+        let pending = hide_next && !line.trim().is_empty();
+        let mut hidden = (partial || quote.is_some() || pending).then_some(line);
+        if hidden.is_some() {
             out.push_str("[redacted]");
-            hide_next = false;
+            if pending {
+                hide_next = false;
+            }
         }
-        let mut short = "";
         let mut rest = line;
         let mut previous = "";
         for part in line.split_inclusive(char::is_whitespace) {
+            let from_here = rest;
             rest = &rest[part.len()..];
             let word = part.trim_end().trim_matches(['\'', '"', '`']);
             if short.is_empty() {
@@ -247,14 +306,15 @@ pub fn diagnostic(text: &str) -> String {
             }
             let mask = mask_for(word, short);
             let syntax = matches!(word, "=" | "==" | "===" | "!=" | "!==" | "=>")
-                || (word == "token" && previous.eq_ignore_ascii_case("unexpected"))
+                || (matches!(word, "token" | "token:")
+                    && previous.eq_ignore_ascii_case("unexpected"))
                 || (mask.credential && source_location(word));
             if embedded_credential(word)
                 || (!syntax && (mask.current || mask.following || mask.credential))
             {
-                if !hidden {
+                if hidden.is_none() {
                     out.push_str("[redacted]");
-                    hidden = true;
+                    hidden = Some(from_here);
                 }
                 // Even a hidden line can introduce the next value, e.g.
                 // "Authorization: Bearer" or a second standalone option.
@@ -267,18 +327,29 @@ pub fn diagnostic(text: &str) -> String {
                         && suffix.is_empty()
                         && (bare_label || word.ends_with([':', '='])));
             }
-            if !hidden {
+            if hidden.is_none() {
                 out.push_str(part);
             }
             if !word.is_empty() {
                 previous = word;
             }
         }
+        let continued = line.trim_end().ends_with('\\');
+        if let Some(masked) = hidden {
+            quote = open_quote(masked, quote);
+            hide_next |= continued;
+        }
+        if !continued {
+            short = "";
+        }
         out.push('\n');
     }
     if !text.ends_with('\n') {
         out.pop();
     }
+    state.hide_next = hide_next;
+    state.quote = quote;
+    state.short = short;
     out
 }
 
@@ -291,6 +362,8 @@ mod tests {
         for line in [
             "src/token.ts(12,3): error TS2322: Type 'string' is not assignable to type 'number'.",
             "src/password_reset.rs:24:9: unexpected token in expression",
+            "error: cannot open src/token.ts: No such file or directory",
+            "SyntaxError: Unexpected token: '}' in JSON",
             "bunx tsc --noEmit src/token.ts",
             "SyntaxError: Unexpected token '}' in JSON at position 27",
             "assertion failed: left == right",
@@ -317,6 +390,36 @@ mod tests {
             assert!(safe.ends_with("last diagnostic\n"), "{safe}");
             assert_eq!(diagnostic(&safe), safe);
         }
+    }
+
+    #[test]
+    fn quoted_values_and_continued_options_are_masked_until_the_value_ends() {
+        for text in [
+            "DB_PASSWORD=\"first-canary\nsecond-canary\nthird-canary\"",
+            "curl -u 'account:first-canary\nsecond-canary'",
+            "Authorization: Bearer\n  \"first-canary\nsecond-canary\"",
+            "TOKEN=\\\n  continued-canary",
+            "curl \\\n  -u user:argument-canary",
+        ] {
+            let safe = diagnostic(&format!("{text}\nlast diagnostic\n"));
+            assert!(!safe.contains("canary"), "{safe}");
+            assert!(safe.ends_with("last diagnostic\n"), "{safe}");
+            assert_eq!(diagnostic(&safe), safe);
+        }
+    }
+
+    #[test]
+    fn a_discarded_line_and_a_pending_label_have_different_boundaries() {
+        for prefix in [b"progress".as_slice(), b"progress\r"] {
+            let mut mask = CheckOutputMask::default();
+            mask.discard(prefix);
+            assert!(mask.finish(b"\nuseful diagnostic\n").contains("useful diagnostic"));
+        }
+        let mut mask = CheckOutputMask::default();
+        mask.discard(b"Authorization: Bearer\n");
+        let text = mask.finish(b"\n  private-canary\nuseful diagnostic\n");
+        assert!(!text.contains("canary"));
+        assert!(text.ends_with("useful diagnostic\n"));
     }
 
     #[test]

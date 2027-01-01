@@ -2117,6 +2117,26 @@ exit 23"#,
                 .as_str()
                 .unwrap();
             assert!(!summary.contains("final-diagnostic") && !summary.contains("typecheck.sh"));
+            if policy == "park" {
+                let aborted = live.run(&["flow", "resume", id, "--abort"]);
+                let reply = refused(&aborted, "CheckFailed", "flow_failed");
+                let detail = &reply["error"]["detail"];
+                assert_eq!(detail["cause"], "aborted");
+                for key in [
+                    "exit",
+                    "exit_code",
+                    "signal",
+                    "step_error",
+                    "step_reason",
+                    "command",
+                    "output_tail",
+                ] {
+                    assert!(detail[key].is_null(), "stale {key} on abort: {detail}");
+                }
+                // The earlier attempt is still available through flow status.
+                let status = live.run(&["flow", "status", id]).ok();
+                assert_eq!(status["runs"][0]["steps"][2]["exit"], 23);
+            }
         });
     }
 }

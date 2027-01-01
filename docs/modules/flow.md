@@ -210,19 +210,25 @@ I include `step_reason`, `exit_code` or `signal`, `plan_id` and a local
 `changed_paths` and `changed_path_count`. I keep the current plan and
 resume step separate from the failed attempt. I never attach an earlier
 attempt's exit or error to a later cutoff, lock wait or manual abort.
+I replace the CLI's generic exit 1 with the check's exit or signal only
+when the child exited normally. I keep a later signal or timeout even
+if the child already printed an error envelope.
 
 I copy only the error code, short reason and bounded redacted message
 from a failed child. I mask rendered environment and flow variable
 values before projection. On resume I reconstruct the step environment
-before reporting changed paths. If I cannot render it, I hide the names
-and keep the count. I apply the shared argument and credential
-rules before clipping. I keep the full local check detail out of the
+from saved variables. If it depended on an inherited value or a binding
+I cannot reconstruct, I hide the names and keep the count. I also keep
+raw filesystem paths out of the verification message. I apply the shared
+argument and credential rules before clipping. I keep the full local check detail out of the
 event, including any spawn error. I read older records without these fields.
 
 On an ordinary rerun after a human gate I accept a legacy `NoCommit`
 for an unchanged publish or an explicitly `Equal` push. I keep missing
 or non-equal push states, timeouts and signals on the failure path.
 I also preserve a nested `flow_step_failed` even if its code is `NoCommit`.
+For a multi-repo publish I check the other repos' outcomes too. I keep
+the failure if a push was refused, interrupted, dropped or uncertain.
 
 ### Inspecting a completed strict flow
 

@@ -220,9 +220,11 @@ impl RunFile {
         d.step_reason.clone_from(&record.reason);
         d.exit_code = record.exit;
         d.signal = record.signal;
-        // A git-strata child exits 1 for every error. Prefer the failing
-        // check's actual exit or signal when the envelope supplies it.
-        if let Some(check) = record.error.as_ref().and_then(StepError::check)
+        // A git-strata child exits 1 for every error. Only replace that
+        // wrapper status. A timeout or signal can follow the last envelope.
+        if record.exit == Some(1)
+            && record.reason.as_deref() == Some("exit_status")
+            && let Some(check) = record.error.as_ref().and_then(StepError::check)
             && (check.exit_code.is_some() || check.signal.is_some())
         {
             d.exit_code = check.exit_code;

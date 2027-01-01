@@ -528,7 +528,8 @@ for the attempt (for example `candidate_changed`, `exit_status` or
   I can open `log_path` locally when the step has a regular
   `<handoff_dir>/steps/NN-name/run.log`. I never send that file.
 - I use `changed_paths` for up to 20 names relative to the candidate's
-  `inputs/` and `changed_path_count` for the total.
+  `inputs/` and `changed_path_count` for the total. On resume I may see
+  `[redacted]` when the original environment cannot be reconstructed.
 - I read `error.code`, `error.reason` and `error.message` when a structured
   error exists. I limit the redacted message to 1,024 bytes. For
   `CheckFailed` I include up to 384 bytes of the check command and the

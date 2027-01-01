@@ -1026,6 +1026,40 @@ fn strict_unknown_command_preserves_the_inspection_gate_before_rebuilding() {
 }
 
 #[test]
+fn resumed_drift_cannot_disclose_a_previous_process_environment_value() {
+    for replacement in [None, Some("different")] {
+        let mut h = Harness::new();
+        let mut f = strict_flow(&h);
+        let unknown = crate::tests::fixture::envelope("Unknown", None, None);
+        h.host.env.insert("PRIVATE_NAME".into(), "file".into());
+        f.steps[0]
+            .env
+            .insert("OUTPUT_NAME".into(), "${PRIVATE_NAME}".into());
+        f.steps[0].run = Some(format!(
+            "echo dirty > \"$OUTPUT_NAME\"; echo '{unknown}'; exit 1"
+        ));
+        let stopped = h.start_with(&f, with_session()).unwrap();
+        assert_eq!(stopped.wait.unwrap().reason, Reason::OutcomeUnknown);
+        h.host.env.clear();
+        if let Some(value) = replacement {
+            h.host.env.insert("PRIVATE_NAME".into(), value.into());
+        }
+        let rebuilt = h.resume(&f, rerun("unit")).unwrap();
+        assert_eq!(rebuilt.state, RunState::Parked);
+        let notice = h.notifier.sent.last().unwrap();
+        let d = notice.diagnostics.as_ref().unwrap();
+        assert_eq!(d.changed_path_count, Some(1));
+        assert_eq!(d.changed_paths, ["[redacted]"]);
+        assert!(
+            !json!(rebuilt.transitions)
+                .to_string()
+                .contains("src/hub/file")
+        );
+        assert!(h.host.published.is_empty());
+    }
+}
+
+#[test]
 fn strict_no_commit_is_not_a_passing_test_after_a_human_wait() {
     let mut h = Harness::new();
     let f = strict_flow(&h);

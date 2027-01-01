@@ -527,7 +527,10 @@ fn outcome(layout: &Layout, file: &RunFile, before: u64) -> Envelope {
     let record = match stopped.and_then(|t| t.step.as_deref()) {
         Some(step) => file.step_by_label(step),
         None => file.steps.iter().find(|r| r.index == file.cursor.step),
-    };
+    }
+    // These stops do not record a child result. The cursor can still
+    // point at the check that parked the run before a manual abort.
+    .filter(|_| !matches!(cause, Some("aborted" | "engine_error")));
     let failed_step = record.map_or(&file.cursor.name, |r| &r.name);
     let diagnostics = stopped.and_then(|t| t.diagnostics.as_ref());
     let mut step_error = record.and_then(|r| r.error.clone());

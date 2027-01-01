@@ -429,6 +429,52 @@ fn strict_check_detail_accepts_old_runs_and_bounds_old_daemon_output() {
 }
 
 #[test]
+fn unchanged_repo_cannot_hide_an_unsent_push_on_a_human_rerun() {
+    let judged = |data, detail| {
+        let reply = json!({"ok":false, "data":data, "error":{
+            "code":"NoCommit","message":"the selected paths do not change B", "detail":detail
+        }})
+        .to_string();
+        let parsed = parse_envelope(reply.as_bytes());
+        judge(&failed_with(&reply), parsed.as_ref(), true, true)
+    };
+    let unchanged = json!({"repo":"app","base":"a".repeat(40)});
+    for (entry, complete) in [
+        (
+            json!({"repo":"lib","push":null,"stopped":"Interrupted"}),
+            false,
+        ),
+        (json!({"repo":"lib","push":null,"stopped":"Dropped"}), false),
+        (
+            json!({"repo":"lib","push":{"kind":"Refused","message":"rejected"}}),
+            false,
+        ),
+        (json!({"repo":"lib","push":{"kind":"Unknown"}}), false),
+        (json!({"repo":"lib","push":{"kind":"Pushed"}}), true),
+        (json!({"repo":"lib","push":null}), true),
+    ] {
+        let mut detail = unchanged.clone();
+        detail["already_published"] = json!([entry]);
+        for outcome in [
+            judged(json!(null), detail),
+            judged(json!({"already_published":[entry]}), unchanged.clone()),
+        ] {
+            if complete {
+                assert_eq!(outcome, Judged::Exited { no_commit: true });
+            } else {
+                assert!(matches!(outcome, Judged::Failed { .. }), "{entry}");
+            }
+        }
+    }
+    let mut detail = unchanged.clone();
+    detail["published_before"] = json!([{"repo":"lib","push":{"kind":"Refused"}}]);
+    let data = json!({"pushes":[{"repo":"lib","outcome":{"kind":"Unknown"}}]});
+    for outcome in [judged(json!(null), detail), judged(data, unchanged)] {
+        assert!(matches!(outcome, Judged::Failed { .. }));
+    }
+}
+
+#[test]
 fn a_push_state_other_than_equal_cannot_complete_an_after_human_rerun() {
     for detail in [
         json!({"repo":"tool"}),
